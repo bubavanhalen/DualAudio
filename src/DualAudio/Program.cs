@@ -63,9 +63,9 @@ using (deviceService)
     {
         Title = "DualAudio",
         Width = 820,
-        Height = 548,
+        Height = 576,
         MinWidth = 440,
-        MinHeight = 480,
+        MinHeight = 500,
         Frame = WindowFrame.Custom,
         DesktopBlur = true,
     };

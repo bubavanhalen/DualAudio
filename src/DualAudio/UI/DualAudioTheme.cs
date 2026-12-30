@@ -36,13 +36,17 @@ public sealed record DualAudioColors(
     SwitchStyle MuteSwitchStyle);
 
 /// <summary>
-/// Authentic Windows 11 Settings Dark & Light themes (neutral Mica base + subtle light-lifted translucent cards).
+/// Authentic Windows 11 Settings Dark & Light themes (neutral Mica base + subtle light-lifted translucent cards)
+/// with automatic Windows 11 system accent color synchronization.
 /// </summary>
 public static class DualAudioTheme
 {
     public static readonly SpringSpec SpringSnappy = new(0.24, 0.12);
     public static readonly SpringSpec SpringSmooth = new(0.32, 0.04);
     public static readonly SpringSpec SpringMeter = new(0.16, 0.0);
+
+    private static readonly ColorF DefaultDarkAccent = ColorF.FromRgb(0x3B82F6);
+    private static readonly ColorF DefaultLightAccent = ColorF.FromRgb(0x005FB8);
 
     private static readonly DualAudioColors DarkPalette = new(
         ChannelA: ColorF.FromRgb(0x60CDFF),
@@ -62,12 +66,10 @@ public static class DualAudioTheme
         MuteAccent: ColorF.FromRgb(0xFF6B81),
         MuteSoft: ColorF.FromRgb(0xFF6B81, 0.15f),
         MuteText: ColorF.FromRgb(0xFF99A4),
-        // WinUI 3 CardBackgroundFillColorDefaultBrush (~5.1% white over #202020 Mica — lighter, not darker!)
         CardSurface: ColorF.FromRgb(0xFFFFFF, 0.052f),
         CardSurfaceHover: ColorF.FromRgb(0xFFFFFF, 0.068f),
         CardBorder: ColorF.FromRgb(0xFFFFFF, 0.062f),
         CardDivider: ColorF.FromRgb(0xFFFFFF, 0.065f),
-        // WinUI 3 ControlFillColorDefaultBrush (~6% white flat pill buttons)
         ControlFill: ColorF.FromRgb(0xFFFFFF, 0.060f),
         ControlBorder: ColorF.FromRgb(0xFFFFFF, 0.075f),
         MeterTrack: ColorF.FromRgb(0xFFFFFF, 0.085f),
@@ -92,7 +94,6 @@ public static class DualAudioTheme
         MuteAccent: ColorF.FromRgb(0xC42B1C),
         MuteSoft: ColorF.FromRgb(0xC42B1C, 0.09f),
         MuteText: ColorF.FromRgb(0xB3261E),
-        // WinUI 3 Light CardBackgroundFillColorDefaultBrush (~70% white over #F3F3F3 Mica)
         CardSurface: ColorF.FromRgb(0xFFFFFF, 0.70f),
         CardSurfaceHover: ColorF.FromRgb(0xFFFFFF, 0.84f),
         CardBorder: ColorF.FromRgb(0x000000, 0.058f),
@@ -103,49 +104,57 @@ public static class DualAudioTheme
         SignalRailIdle: ColorF.FromRgb(0x000000, 0.11f),
         MuteSwitchStyle: new SwitchStyle { On = ColorF.FromRgb(0xC42B1C) });
 
-    public static Theme Dark { get; } = Theme.Dark.WithAccent(ColorF.FromRgb(0x3B82F6)) with
+    public static Theme CreateDark(ColorF? systemAccent = null)
     {
-        // Neutral Windows 11 Settings Mica dark charcoal (#202020), zero cold blue cast
-        Background = ColorF.FromRgb(0x202020),
-        Surface = ColorF.FromRgb(0x2B2B2B),
-        RaisedSurface = ColorF.FromRgb(0x2C2C2C),
-        Border = ColorF.FromRgb(0x383838),
-        Field = ColorF.FromRgb(0xFFFFFF, 0.058f),
-        FieldBorder = ColorF.FromRgb(0xFFFFFF, 0.085f),
-        Well = ColorF.FromRgb(0xFFFFFF, 0.045f),
-        Hover = ColorF.FromRgb(0xFFFFFF, 0.065f),
-        Pressed = ColorF.FromRgb(0xFFFFFF, 0.04f),
-        Text = ColorF.FromRgb(0xFFFFFF),
-        MutedText = ColorF.FromRgb(0xC2C2C2),
-        DesktopTint = 0.86f,
-        CardRadius = 8f,
-        Radius = 5f,
-        CardShadow = default,
-        Spring = SpringSnappy,
-        AppColors = DarkPalette,
-    };
+        ColorF accent = systemAccent ?? DefaultDarkAccent;
+        return Theme.Dark.WithAccent(accent) with
+        {
+            Background = ColorF.FromRgb(0x202020),
+            Surface = ColorF.FromRgb(0x2B2B2B),
+            RaisedSurface = ColorF.FromRgb(0x2C2C2C),
+            Border = ColorF.FromRgb(0x383838),
+            Field = ColorF.FromRgb(0xFFFFFF, 0.058f),
+            FieldBorder = ColorF.FromRgb(0xFFFFFF, 0.085f),
+            Well = ColorF.FromRgb(0xFFFFFF, 0.045f),
+            Hover = ColorF.FromRgb(0xFFFFFF, 0.065f),
+            Pressed = ColorF.FromRgb(0xFFFFFF, 0.04f),
+            Text = ColorF.FromRgb(0xFFFFFF),
+            MutedText = ColorF.FromRgb(0xC2C2C2),
+            DesktopTint = 0.86f,
+            CardRadius = 8f,
+            Radius = 5f,
+            CardShadow = default,
+            Spring = SpringSnappy,
+            AppColors = DarkPalette,
+        };
+    }
 
-    public static Theme Light { get; } = Theme.Light.WithAccent(ColorF.FromRgb(0x005FB8)) with
+    public static Theme CreateLight(ColorF? systemAccent = null)
     {
-        // Neutral Windows 11 Settings Mica light (#F3F3F3)
-        Background = ColorF.FromRgb(0xF3F3F3),
-        Surface = ColorF.FromRgb(0xFBFBFB),
-        RaisedSurface = ColorF.FromRgb(0xFFFFFF),
-        Border = ColorF.FromRgb(0xE5E5E5),
-        Field = ColorF.FromRgb(0xFFFFFF, 0.72f),
-        FieldBorder = ColorF.FromRgb(0x000000, 0.095f),
-        Well = ColorF.FromRgb(0x000000, 0.038f),
-        Hover = ColorF.FromRgb(0x000000, 0.04f),
-        Pressed = ColorF.FromRgb(0x000000, 0.025f),
-        Text = ColorF.FromRgb(0x1B1B1B),
-        MutedText = ColorF.FromRgb(0x5C5C5C),
-        DesktopTint = 0.88f,
-        CardRadius = 8f,
-        Radius = 5f,
-        CardShadow = default,
-        Spring = SpringSnappy,
-        AppColors = LightPalette,
-    };
+        ColorF accent = systemAccent ?? DefaultLightAccent;
+        return Theme.Light.WithAccent(accent) with
+        {
+            Background = ColorF.FromRgb(0xF3F3F3),
+            Surface = ColorF.FromRgb(0xFBFBFB),
+            RaisedSurface = ColorF.FromRgb(0xFFFFFF),
+            Border = ColorF.FromRgb(0xE5E5E5),
+            Field = ColorF.FromRgb(0xFFFFFF, 0.72f),
+            FieldBorder = ColorF.FromRgb(0x000000, 0.095f),
+            Well = ColorF.FromRgb(0x000000, 0.038f),
+            Hover = ColorF.FromRgb(0x000000, 0.04f),
+            Pressed = ColorF.FromRgb(0x000000, 0.025f),
+            Text = ColorF.FromRgb(0x1B1B1B),
+            MutedText = ColorF.FromRgb(0x5C5C5C),
+            DesktopTint = 0.88f,
+            CardRadius = 8f,
+            Radius = 5f,
+            CardShadow = default,
+            Spring = SpringSnappy,
+            AppColors = LightPalette,
+        };
+    }
 
+    public static Theme Dark { get; } = CreateDark();
+    public static Theme Light { get; } = CreateLight();
     public static Theme System { get; } = Theme.Follow(Light, Dark);
 }

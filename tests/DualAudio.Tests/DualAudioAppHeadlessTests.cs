@@ -148,4 +148,125 @@ public sealed class DualAudioAppHeadlessTests
 
         host.Close();
     }
+
+    [Fact]
+    public void KeyboardShortcutsControlRoutingAndMuteStates()
+    {
+        using var devices = new HeadlessDeviceService();
+        using var router = new HeadlessAudioRouter(devices);
+        var app = new DualAudioApp(devices, router);
+
+        using FontLibrary? fonts = FontLibrary.CreateDefault();
+        using var host = new HeadlessHost(
+            app,
+            new HeadlessOptions
+            {
+                Width = 820,
+                Height = 576,
+                Frame = WindowFrame.Custom,
+                Fonts = fonts,
+                Render = false,
+            });
+
+        host.Settle();
+        Assert.False(router.Status.IsRunning);
+
+        // Ctrl+Space starts routing, Ctrl+1 mutes A, Ctrl+2 mutes B, Ctrl+Space stops routing.
+        host.Key(Keys.Space, KeyModifiers.Ctrl);
+        host.Settle();
+        Assert.True(router.Status.IsRunning);
+
+        host.Key(Keys.D1, KeyModifiers.Ctrl);
+        host.Settle();
+        Assert.True(router.LastMutedA);
+        Assert.False(router.LastMutedB);
+
+        host.Key(Keys.D2, KeyModifiers.Ctrl);
+        host.Settle();
+        Assert.True(router.LastMutedB);
+
+        host.Key(Keys.Space, KeyModifiers.Ctrl);
+        host.Settle();
+        Assert.False(router.Status.IsRunning);
+        Assert.Empty(host.Check());
+
+        host.Close();
+    }
+
+    [Fact]
+    public void AppSettingsPersistAndRestoreAcrossAppSessions()
+    {
+        string tempDir = Path.Combine(Path.GetTempPath(), $"dualaudio-settings-{Guid.NewGuid():N}");
+
+        try
+        {
+            using (var devices1 = new HeadlessDeviceService())
+            using (var router1 = new HeadlessAudioRouter(devices1))
+            using (FontLibrary? fonts = FontLibrary.CreateDefault())
+            {
+                var app1 = new DualAudioApp(devices1, router1, settingsDirectoryOverride: tempDir);
+                using var host1 = new HeadlessHost(
+                    app1,
+                    new HeadlessOptions { Width = 820, Height = 576, Fonts = fonts, Render = false });
+
+                host1.Settle();
+                host1.Click("Increase Output A Sync Delay by 10 ms", Role.Button);
+                host1.Click("Increase Output A Sync Delay by 10 ms", Role.Button);
+                host1.Click("Mute Output B", Role.Switch);
+                host1.Click("Switch to Light Theme", Role.Button);
+                host1.Settle();
+                host1.Close();
+            }
+
+            DualAudioSettings? saved = AppSettingsStore.TryLoad(tempDir);
+            Assert.NotNull(saved);
+            Assert.Equal(20, saved.DelayMsA);
+            Assert.True(saved.MutedB);
+            Assert.Equal("light", saved.ThemePreference);
+
+            // Second session restores delay, mute, and theme cleanly.
+            using (var devices2 = new HeadlessDeviceService())
+            using (var router2 = new HeadlessAudioRouter(devices2))
+            using (FontLibrary? fonts = FontLibrary.CreateDefault())
+            {
+                var app2 = new DualAudioApp(devices2, router2, settingsDirectoryOverride: tempDir);
+                using var host2 = new HeadlessHost(
+                    app2,
+                    new HeadlessOptions { Width = 820, Height = 576, Fonts = fonts, Render = false });
+
+                host2.Settle();
+                host2.Click("Start Routing", Role.Button);
+                host2.Settle();
+
+                Assert.Equal(20, router2.LastDelayMsA);
+                Assert.True(router2.LastMutedB);
+                Assert.False(router2.LastMutedA);
+                Assert.Empty(host2.Check());
+                host2.Close();
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public void WindowsAccentColorParsesAbgrAndArgbAndRejectsDegenerateValues()
+    {
+        // Registry ABGR: 0xFF_D4_78_00 -> R=0x00, G=0x78, B=0xD4 (Windows Fluent Blue).
+        Assert.True(WindowsAccentColor.TryParseRegistryAbgr(0xFFD47800u, out ColorF abgr));
+        Assert.Equal(ColorF.FromRgb(0x0078D4), abgr);
+
+        // DWM ARGB: 0xFF_60_CD_FF -> R=0x60, G=0xCD, B=0xFF.
+        Assert.True(WindowsAccentColor.TryParseDwmArgb(0xFF60CDFFu, out ColorF argb));
+        Assert.Equal(ColorF.FromRgb(0x60CDFF), argb);
+
+        // Near-black and near-white must be rejected cleanly so UI keeps high contrast.
+        Assert.False(WindowsAccentColor.TryParseRegistryAbgr(0xFF050505u, out _));
+        Assert.False(WindowsAccentColor.TryParseDwmArgb(0xFFFAFAFAu, out _));
+    }
 }

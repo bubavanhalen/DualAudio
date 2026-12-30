@@ -6,9 +6,8 @@ namespace DualAudio.UI;
 
 /// <summary>
 /// Native Windows 11 Settings-aligned Fluent frontend for DualAudio: frameless Mica translucency,
-/// subtle light-lifted translucent cards with hairline inner dividers, top action header (zero dead
-/// space on tall or snapped windows), live 7-bar acoustic visualizer, GPU signal-flow pulses,
-/// spring-driven RingArc volume dials, and 0 B steady-state allocations.
+/// automatic Windows system accent color sync, live GPU audio waveform (Plot), music-reactive signal
+/// bridge, peak-hold VU meters, Native AOT auto-save settings, Fluent toasts, and keyboard shortcuts.
 /// </summary>
 public sealed partial class DualAudioApp : App
 {
@@ -16,10 +15,23 @@ public sealed partial class DualAudioApp : App
     private const int OutputACardId = 10;
     private const int OutputBCardId = 20;
     private const int DelayStepMs = 10;
+    private const int WaveformSlots = 48;
     private const double MeterPollIntervalSeconds = 0.05;
+    private const double PeakHoldDurationSeconds = 0.85;
 
     private static readonly float[] VisualizerWeights = [0.38f, 0.70f, 0.96f, 1.00f, 0.88f, 0.64f, 0.34f];
     private static readonly float[] VisualizerPeriods = [1.20f, 0.95f, 0.82f, 0.76f, 0.88f, 1.02f, 1.28f];
+
+    // Smooth deterministic waveform envelope used in headless mode so screenshots show realistic audio motion at 0 B.
+    private static readonly float[] HeadlessLiveWave =
+    [
+        0.16f, 0.24f, 0.38f, 0.56f, 0.44f, 0.32f, 0.52f, 0.74f,
+        0.62f, 0.48f, 0.36f, 0.64f, 0.82f, 0.70f, 0.46f, 0.30f,
+        0.42f, 0.66f, 0.88f, 0.76f, 0.52f, 0.38f, 0.58f, 0.78f,
+        0.68f, 0.44f, 0.28f, 0.50f, 0.72f, 0.84f, 0.60f, 0.42f,
+        0.34f, 0.62f, 0.80f, 0.66f, 0.48f, 0.36f, 0.54f, 0.74f,
+        0.64f, 0.46f, 0.32f, 0.52f, 0.68f, 0.54f, 0.38f, 0.24f,
+    ];
 
     private static readonly string SourceModeLabel = OperatingSystem.IsMacOS()
         ? "CoreAudio"
@@ -30,6 +42,12 @@ public sealed partial class DualAudioApp : App
     private readonly IAudioDeviceService _deviceService;
     private readonly IAudioRouter _router;
     private readonly ITrayService _trayService;
+    private readonly string? _settingsDirectoryOverride;
+
+    private Theme _darkTheme = DualAudioTheme.Dark;
+    private Theme _lightTheme = DualAudioTheme.Light;
+    private Theme _systemTheme = DualAudioTheme.System;
+    private string _themePreference = "system";
 
     private readonly SelectState _sourceSelect = new(0);
     private readonly SelectState _outputASelect = new(0);
@@ -43,6 +61,11 @@ public sealed partial class DualAudioApp : App
     private readonly SliderState _delayA = new(min: 0f, max: 300f, value: 0f, step: 1f);
     private readonly SliderState _delayB = new(min: 0f, max: 300f, value: 0f, step: 1f);
 
+    // GPU scrolling waveform series (changed in place: 0 B steady-state allocations).
+    private readonly PlotSeries _waveformSeries = new(WaveformSlots);
+    private readonly float[] _waveformResetBuffer = new float[WaveformSlots];
+    private readonly ToastState _toasts = new();
+
     private IReadOnlyList<AudioDeviceInfo> _devices = [];
     private SelectOption[] _sourceOptions = [new SelectOption("No active audio devices")];
     private SelectOption[] _outputOptions = [new SelectOption("None (Disabled)", "Skip this output")];
@@ -51,11 +74,17 @@ public sealed partial class DualAudioApp : App
     private bool _mutedB;
     private bool _isWindowVisible = true;
     private bool _quitRequested;
+    private bool _settingsDirty;
 
-    // Smoothed UI audio peak envelopes (0..1) updated lock-free while streaming.
+    // Smoothed UI audio peak envelopes + studio peak-hold markers (0..1) updated lock-free while streaming.
     private float _smoothedSourceLevel;
     private float _smoothedLevelA;
     private float _smoothedLevelB;
+    private float _peakHoldA;
+    private float _peakHoldB;
+    private double _peakHoldUntilA;
+    private double _peakHoldUntilB;
+    private double _waveformPhase;
 
     private readonly Lock _statusSync = new();
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
@@ -67,13 +96,18 @@ public sealed partial class DualAudioApp : App
     public DualAudioApp(
         IAudioDeviceService deviceService,
         IAudioRouter router,
-        ITrayService? trayService = null)
+        ITrayService? trayService = null,
+        string? settingsDirectoryOverride = null)
     {
         _deviceService = deviceService ?? throw new ArgumentNullException(nameof(deviceService));
         _router = router ?? throw new ArgumentNullException(nameof(router));
         _trayService = trayService ?? new NoOpTrayService();
+        _settingsDirectoryOverride = settingsDirectoryOverride;
 
-        Theme = DualAudioTheme.System;
+        _waveformSeries.SetRange(0f, 1.05f);
+        ResetWaveformToIdle();
+
+        Theme = _systemTheme;
     }
 
     protected override void Started(UiContext ui)
@@ -82,7 +116,13 @@ public sealed partial class DualAudioApp : App
         _router.StatusChanged += OnRouterStatusChanged;
         _trayService.CommandInvoked += OnTrayCommand;
 
+        if (!IsHeadless)
+        {
+            ApplySystemAccentColor();
+        }
+
         RefreshDevicesInternal(selectInitialDefaults: true);
+        RestoreSavedSettingsIfAvailable();
         _trayService.Start(Window.Native, BuildTrayState());
     }
 
@@ -105,6 +145,8 @@ public sealed partial class DualAudioApp : App
         }
 
         _disposed = true;
+        SaveSettingsIfEnabled(force: true);
+
         _trayService.CommandInvoked -= OnTrayCommand;
         _deviceService.DevicesChanged -= OnSystemDevicesChanged;
         _router.StatusChanged -= OnRouterStatusChanged;
@@ -118,6 +160,12 @@ public sealed partial class DualAudioApp : App
     protected override void Render()
     {
         UpdateLiveMeterEnvelopes();
+
+        // Global keyboard shortcuts (never conflict with focused button Space or slider arrow keys).
+        Shortcut(Keys.Space, KeyModifiers.Ctrl, ToggleRoutingCommand);
+        Shortcut(Keys.D1, KeyModifiers.Ctrl, ToggleMuteACommand);
+        Shortcut(Keys.D2, KeyModifiers.Ctrl, ToggleMuteBCommand);
+        Shortcut(Keys.R, KeyModifiers.Ctrl, RefreshDevicesCommand);
 
         DualAudioColors palette = Colors.App<DualAudioColors>();
         bool stackedOutputs = Below(680);
@@ -148,6 +196,7 @@ public sealed partial class DualAudioApp : App
                         volumeLabel: "Output A Volume",
                         delayLabel: "Output A Sync Delay",
                         muteLabel: "Mute Output A",
+                        muteTooltip: "Mute Output A (Ctrl+1)",
                         decDelayLabel: "Decrease Output A Sync Delay by 10 ms",
                         incDelayLabel: "Increase Output A Sync Delay by 10 ms",
                         resetDelayLabel: "Reset Output A Sync Delay",
@@ -158,6 +207,7 @@ public sealed partial class DualAudioApp : App
                         pipelineState: _status.OutputAState,
                         activeSampleRate: _status.OutputASampleRate,
                         liveLevel: _smoothedLevelA,
+                        peakHold: _peakHoldA,
                         channelAccent: palette.ChannelA,
                         channelSoft: palette.ChannelASoft,
                         channelText: palette.ChannelAText,
@@ -179,6 +229,7 @@ public sealed partial class DualAudioApp : App
                         volumeLabel: "Output B Volume",
                         delayLabel: "Output B Sync Delay",
                         muteLabel: "Mute Output B",
+                        muteTooltip: "Mute Output B (Ctrl+2)",
                         decDelayLabel: "Decrease Output B Sync Delay by 10 ms",
                         incDelayLabel: "Increase Output B Sync Delay by 10 ms",
                         resetDelayLabel: "Reset Output B Sync Delay",
@@ -189,6 +240,7 @@ public sealed partial class DualAudioApp : App
                         pipelineState: _status.OutputBState,
                         activeSampleRate: _status.OutputBSampleRate,
                         liveLevel: _smoothedLevelB,
+                        peakHold: _peakHoldB,
                         channelAccent: palette.ChannelB,
                         channelSoft: palette.ChannelBSoft,
                         channelText: palette.ChannelBText,
@@ -205,6 +257,9 @@ public sealed partial class DualAudioApp : App
                 }
             }
         }
+
+        // Non-intrusive Fluent toasts stacked in bottom-right corner.
+        Toasts(_toasts, ToastChangedCommand);
     }
 
     private void RenderUnifiedTitleBar(DualAudioColors palette, bool compact)
@@ -281,7 +336,6 @@ public sealed partial class DualAudioApp : App
             .ItemsCenter()
             .WrapItems())
         {
-            // Left: Windows 11 Settings-style page title + calm inline status line
             using (Column().MinWidth(0).Grow().Gap(3))
             {
                 Text("DualAudio").Title().Bold().LetterSpacing(-0.3f).Ellipsis();
@@ -322,7 +376,6 @@ public sealed partial class DualAudioApp : App
                 }
             }
 
-            // Right: Primary Fluent action + subtle Hide to Tray directly beside the page title
             using (Row().Gap(8).ItemsCenter())
             {
                 if (_trayService.IsActive && !compact)
@@ -333,6 +386,7 @@ public sealed partial class DualAudioApp : App
                 if (isLive)
                 {
                     Button(DualAudioIcons.Stop, "Stop Routing", ToggleRoutingCommand, ButtonKind.Destructive)
+                        .Tooltip("Stop routing (Ctrl+Space)")
                         .Morph("routing-cta")
                         .Animate(DualAudioTheme.SpringSnappy);
                 }
@@ -340,6 +394,7 @@ public sealed partial class DualAudioApp : App
                 {
                     Button(DualAudioIcons.Play, "Start Routing", ToggleRoutingCommand, ButtonKind.Primary)
                         .Disabled(!canStart)
+                        .Tooltip("Start routing (Ctrl+Space)")
                         .Morph("routing-cta")
                         .Animate(DualAudioTheme.SpringSnappy);
                 }
@@ -359,7 +414,7 @@ public sealed partial class DualAudioApp : App
             .Border(1, cardBorder)
             .PaintSpring(DualAudioTheme.SpringSmooth))
         {
-            // Top section: Fluent Settings row (icon + title + visualizer + selector)
+            // Section 1: Header + device selector + GPU live audio waveform
             using (Column().PadX(16).PadY(13).Gap(10))
             {
                 using (Row().Gap(10).ItemsCenter())
@@ -398,14 +453,22 @@ public sealed partial class DualAudioApp : App
                         .Disabled(_status.IsRunning || _devices.Count == 0);
 
                     Button(DualAudioIcons.Refresh, "Refresh", RefreshDevicesCommand, ButtonKind.Standard, label: "Refresh Devices")
+                        .Tooltip("Refresh audio devices (Ctrl+R)")
                         .FillWidth(compact);
                 }
+
+                // Live GPU oscilloscope waveform ribbon (serene flat hairline in standby, scrolling studio wave when live)
+                Plot(_waveformSeries, lineWidth: isLive ? 1.8f : 1.2f, area: isLive ? 0.24f : 0.05f, fade: true)
+                    .Decorative()
+                    .FillWidth()
+                    .Height(24)
+                    .TextColor(isLive ? palette.Live : palette.SignalRailIdle);
             }
 
             // Hairline Windows 11 Settings inner divider
             Box().Decorative().FillWidth().Height(1).Fill(palette.CardDivider);
 
-            // Integrated signal bridge strip
+            // Section 2: Music-reactive symmetrical signal bridge
             using (Row().PadX(16).PadY(9))
             {
                 RenderSymmetricalSignalBridge(palette);
@@ -415,7 +478,7 @@ public sealed partial class DualAudioApp : App
 
     private void RenderAcousticVisualizer(DualAudioColors palette, bool isLive)
     {
-        float energy = isLive ? MathF.Max(0.28f, _smoothedSourceLevel) : 0f;
+        float energy = isLive ? MathF.Max(0.20f, _smoothedSourceLevel) : 0f;
         ColorF barColor = isLive ? palette.Live : palette.SignalRailIdle;
 
         using (Row().Decorative().Height(16).Gap(3).ItemsCenter())
@@ -433,7 +496,7 @@ public sealed partial class DualAudioApp : App
                     .Pill()
                     .Fill(barColor)
                     .Animate(DualAudioTheme.SpringMeter)
-                    .Loop(isLive ? LoopKind.Bounce : LoopKind.None, VisualizerPeriods[i]);
+                    .Loop(isLive && energy > 0.04f ? LoopKind.Bounce : LoopKind.None, VisualizerPeriods[i]);
             }
         }
     }
@@ -441,6 +504,10 @@ public sealed partial class DualAudioApp : App
     private void RenderSymmetricalSignalBridge(DualAudioColors palette)
     {
         bool isLive = _status.IsRunning;
+        float energy = isLive ? Math.Clamp(_smoothedSourceLevel, 0f, 1f) : 0f;
+        float railAlpha = 0.20f + (0.24f * energy);
+        float pulseOpacity = isLive ? (0.35f + (0.65f * energy)) : 0f;
+
         bool hasA = GetSelectedOutputId(_outputASelect) != null;
         bool hasB = GetSelectedOutputId(_outputBSelect) != null;
         bool activeA = isLive && _status.OutputAState == OutputPipelineState.Active;
@@ -449,13 +516,13 @@ public sealed partial class DualAudioApp : App
         bool mutedB = hasB && (_mutedB || _status.OutputBState == OutputPipelineState.Muted);
 
         ColorF railA = activeA
-            ? palette.ChannelA.WithAlpha(0.28f)
+            ? palette.ChannelA.WithAlpha(railAlpha)
             : mutedA
                 ? palette.MuteAccent.WithAlpha(0.24f)
                 : palette.SignalRailIdle;
 
         ColorF railB = activeB
-            ? palette.ChannelB.WithAlpha(0.28f)
+            ? palette.ChannelB.WithAlpha(railAlpha)
             : mutedB
                 ? palette.MuteAccent.WithAlpha(0.24f)
                 : palette.SignalRailIdle;
@@ -480,6 +547,7 @@ public sealed partial class DualAudioApp : App
                         .WidthOfParent(0.36f)
                         .Height(3)
                         .Pill()
+                        .Opacity(pulseOpacity)
                         .Gradient(GradientFill.Linear(palette.ChannelA, palette.ChannelA.WithAlpha(0.12f), 90f))
                         .Loop(LoopKind.Slide, 1.35f, from: 1.05f, span: -1.45f);
                 }
@@ -508,6 +576,7 @@ public sealed partial class DualAudioApp : App
                         .WidthOfParent(0.36f)
                         .Height(3)
                         .Pill()
+                        .Opacity(pulseOpacity)
                         .Gradient(GradientFill.Linear(palette.ChannelB.WithAlpha(0.12f), palette.ChannelB, 90f))
                         .Loop(LoopKind.Slide, 1.50f, from: -0.40f, span: 1.45f);
                 }
@@ -554,6 +623,7 @@ public sealed partial class DualAudioApp : App
         string volumeLabel,
         string delayLabel,
         string muteLabel,
+        string muteTooltip,
         string decDelayLabel,
         string incDelayLabel,
         string resetDelayLabel,
@@ -564,6 +634,7 @@ public sealed partial class DualAudioApp : App
         OutputPipelineState pipelineState,
         int activeSampleRate,
         float liveLevel,
+        float peakHold,
         ColorF channelAccent,
         ColorF channelSoft,
         ColorF channelText,
@@ -584,7 +655,6 @@ public sealed partial class DualAudioApp : App
         bool isBoost = !isDisabledOutput && volumePercent > 100 && !isMuted;
         bool isLiveActive = _status.IsRunning && pipelineState == OutputPipelineState.Active;
 
-        // Subtle Windows 11 Settings border: whisper-quiet neutral at rest, refined tint only when live/muted.
         ColorF cardBorder = isDisabledOutput
             ? palette.CardBorder
             : isMuted
@@ -598,6 +668,10 @@ public sealed partial class DualAudioApp : App
             : isBoost
                 ? palette.Boost
                 : channelAccent;
+
+        ColorF peakMarkerColor = isBoost || peakHold > 0.92f
+            ? palette.Boost
+            : channelText;
 
         float volumeArcDegrees = isDisabledOutput || isMuted
             ? 0f
@@ -613,7 +687,7 @@ public sealed partial class DualAudioApp : App
             .Border(1, cardBorder)
             .PaintSpring(DualAudioTheme.SpringSmooth))
         {
-            // Section 1: Channel identity, status badge, device selector, and subtle peak meter
+            // Section 1: Channel identity, status badge, device selector, and Peak-Hold VU meter
             using (Column().MinWidth(0).PadX(16).PadY(13).Gap(10))
             {
                 using (Row().MinWidth(0).Gap(10).ItemsCenter())
@@ -636,12 +710,12 @@ public sealed partial class DualAudioApp : App
                     .FillWidth()
                     .Disabled(_status.IsRunning);
 
-                Progress(isDisabledOutput || isMuted ? 0f : liveLevel, color: meterColor)
-                    .Decorative()
-                    .FillWidth()
-                    .Height(3)
-                    .Radius(2)
-                    .Animate(DualAudioTheme.SpringMeter);
+                RenderPeakHoldMeter(
+                    liveLevel: isDisabledOutput || isMuted ? 0f : liveLevel,
+                    peakHold: isDisabledOutput || isMuted ? 0f : peakHold,
+                    meterColor: meterColor,
+                    peakColor: peakMarkerColor,
+                    palette: palette);
             }
 
             // Hairline Windows 11 Settings inner divider
@@ -650,7 +724,6 @@ public sealed partial class DualAudioApp : App
             // Section 2: Volume & Sync delay sliders (gracefully disabled when output is Off)
             using (Column().MinWidth(0).PadX(16).PadY(12).Gap(10).Disabled(isDisabledOutput))
             {
-                // Volume row
                 using (Column().MinWidth(0).Gap(4))
                 {
                     using (Row().MinWidth(0).Gap(7).ItemsCenter().WrapItems())
@@ -698,7 +771,6 @@ public sealed partial class DualAudioApp : App
                     Slider(volumeSlider, volumeChanged, label: volumeLabel).FillWidth();
                 }
 
-                // Sync delay row
                 using (Column().MinWidth(0).Gap(4))
                 {
                     using (Row().MinWidth(0).Gap(5).ItemsCenter().WrapItems())
@@ -757,7 +829,8 @@ public sealed partial class DualAudioApp : App
             // Section 3: Clean Windows 11 Settings-style toggle row
             using (Row().MinWidth(0).PadX(16).PadY(10).Gap(8).ItemsCenter().WrapItems().Disabled(isDisabledOutput))
             {
-                Switch("Mute", isMuted, toggleMute, style: palette.MuteSwitchStyle, label: muteLabel);
+                Switch("Mute", isMuted, toggleMute, style: palette.MuteSwitchStyle, label: muteLabel)
+                    .Tooltip(muteTooltip);
                 Spacer();
 
                 if (isMuted)
@@ -768,6 +841,53 @@ public sealed partial class DualAudioApp : App
                 {
                     int extra = volumePercent - 100;
                     Text($"+{extra}% boost").Caption().Bold().TextColor(palette.BoostText);
+                }
+            }
+        }
+    }
+
+    private void RenderPeakHoldMeter(
+        float liveLevel,
+        float peakHold,
+        ColorF meterColor,
+        ColorF peakColor,
+        DualAudioColors palette)
+    {
+        using (Row()
+            .Decorative()
+            .FillWidth()
+            .Height(4)
+            .Pill()
+            .Clip()
+            .Fill(palette.MeterTrack))
+        {
+            Progress(liveLevel, color: meterColor)
+                .Decorative()
+                .FillWidth()
+                .Height(4)
+                .Radius(2)
+                .Animate(DualAudioTheme.SpringMeter);
+
+            // Luminous floating peak-hold pip positioned dynamically by percentage width.
+            if (peakHold > 0.04f)
+            {
+                using (Row()
+                    .Decorative()
+                    .HitTest(false)
+                    .Pin(Align.Start, Align.Center)
+                    .FillWidth()
+                    .Height(4)
+                    .ItemsCenter())
+                {
+                    float offsetShare = Math.Clamp(peakHold - 0.016f, 0f, 0.984f);
+                    Box().Decorative().WidthOfParent(offsetShare).Height(1);
+                    Box()
+                        .Decorative()
+                        .Width(4)
+                        .Height(4)
+                        .Pill()
+                        .Fill(peakColor)
+                        .Animate(DualAudioTheme.SpringMeter);
                 }
             }
         }
@@ -876,6 +996,8 @@ public sealed partial class DualAudioApp : App
             _smoothedSourceLevel = 0f;
             _smoothedLevelA = 0f;
             _smoothedLevelB = 0f;
+            _peakHoldA = 0f;
+            _peakHoldB = 0f;
             return;
         }
 
@@ -885,6 +1007,8 @@ public sealed partial class DualAudioApp : App
             _smoothedSourceLevel = levels.SourcePeak;
             _smoothedLevelA = levels.OutputAPeak;
             _smoothedLevelB = levels.OutputBPeak;
+            _peakHoldA = levels.OutputAPeak > 0.02f ? Math.Clamp(levels.OutputAPeak + 0.12f, 0f, 0.96f) : 0f;
+            _peakHoldB = levels.OutputBPeak > 0.02f ? Math.Clamp(levels.OutputBPeak + 0.12f, 0f, 0.96f) : 0f;
             return;
         }
 
@@ -892,7 +1016,39 @@ public sealed partial class DualAudioApp : App
         _smoothedLevelA = SmoothMeter(_smoothedLevelA, levels.OutputAPeak);
         _smoothedLevelB = SmoothMeter(_smoothedLevelB, levels.OutputBPeak);
 
+        UpdatePeakHold(_smoothedLevelA, ref _peakHoldA, ref _peakHoldUntilA);
+        UpdatePeakHold(_smoothedLevelB, ref _peakHoldB, ref _peakHoldUntilB);
+
+        // Push next scrolling GPU waveform sample (0 B allocated).
+        _waveformPhase += 0.55;
+        float wavePoint = _smoothedSourceLevel <= 0.01f
+            ? 0.06f
+            : Math.Clamp(
+                0.08f + (_smoothedSourceLevel * (0.72f + (0.24f * MathF.Sin((float)_waveformPhase)))),
+                0.06f,
+                1.0f);
+        _waveformSeries.Add(wavePoint);
+
         RenderAt(Now + MeterPollIntervalSeconds);
+    }
+
+    private void UpdatePeakHold(float currentLevel, ref float peakHold, ref double holdUntil)
+    {
+        if (currentLevel >= peakHold)
+        {
+            peakHold = currentLevel;
+            holdUntil = Now + PeakHoldDurationSeconds;
+        }
+        else if (Now >= holdUntil)
+        {
+            peakHold = MathF.Max(currentLevel, peakHold - 0.032f);
+        }
+    }
+
+    private void ResetWaveformToIdle()
+    {
+        Array.Fill(_waveformResetBuffer, 0.08f);
+        _waveformSeries.Set(_waveformResetBuffer);
     }
 
     private static float SmoothMeter(float current, float target)
@@ -901,6 +1057,123 @@ public sealed partial class DualAudioApp : App
         return clamped >= current
             ? current + ((clamped - current) * 0.65f)
             : MathF.Max(0f, current * 0.80f);
+    }
+
+    private void ApplySystemAccentColor()
+    {
+        ColorF? accent = WindowsAccentColor.TryReadSystemAccent();
+        if (accent == null)
+        {
+            return;
+        }
+
+        _darkTheme = DualAudioTheme.CreateDark(accent);
+        _lightTheme = DualAudioTheme.CreateLight(accent);
+        _systemTheme = Theme.Follow(_lightTheme, _darkTheme);
+        ApplyThemePreference(_themePreference);
+    }
+
+    private void ApplyThemePreference(string preference)
+    {
+        _themePreference = preference;
+        Theme = preference switch
+        {
+            "dark" => _darkTheme,
+            "light" => _lightTheme,
+            _ => _systemTheme,
+        };
+    }
+
+    private bool ShouldPersistSettings => !IsHeadless || !string.IsNullOrWhiteSpace(_settingsDirectoryOverride);
+
+    private void RestoreSavedSettingsIfAvailable()
+    {
+        if (!ShouldPersistSettings)
+        {
+            return;
+        }
+
+        DualAudioSettings? saved = AppSettingsStore.TryLoad(_settingsDirectoryOverride);
+        if (saved == null)
+        {
+            return;
+        }
+
+        _volumeA.Value = saved.VolumeA;
+        _volumeB.Value = saved.VolumeB;
+        _delayA.Value = saved.DelayMsA;
+        _delayB.Value = saved.DelayMsB;
+        _mutedA = saved.MutedA;
+        _mutedB = saved.MutedB;
+        ApplyThemePreference(saved.ThemePreference);
+
+        if (_devices.Count > 0)
+        {
+            int foundSrc = FindDeviceIndex(_devices, saved.SourceDeviceId);
+            if (foundSrc >= 0)
+            {
+                _sourceSelect.Selected = foundSrc;
+            }
+
+            if (saved.OutputADeviceId == null)
+            {
+                _outputASelect.Selected = 0;
+            }
+            else
+            {
+                int foundA = FindDeviceIndex(_devices, saved.OutputADeviceId);
+                if (foundA >= 0)
+                {
+                    _outputASelect.Selected = foundA + 1;
+                }
+            }
+
+            if (saved.OutputBDeviceId == null)
+            {
+                _outputBSelect.Selected = 0;
+            }
+            else
+            {
+                int foundB = FindDeviceIndex(_devices, saved.OutputBDeviceId);
+                if (foundB >= 0)
+                {
+                    _outputBSelect.Selected = foundB + 1;
+                }
+            }
+        }
+    }
+
+    private void SaveSettingsIfEnabled(bool force = false)
+    {
+        if (!ShouldPersistSettings || (!force && !_settingsDirty))
+        {
+            return;
+        }
+
+        _settingsDirty = false;
+        var snapshot = new DualAudioSettings
+        {
+            SourceDeviceId = GetSelectedSourceId(),
+            OutputADeviceId = GetSelectedOutputId(_outputASelect),
+            OutputBDeviceId = GetSelectedOutputId(_outputBSelect),
+            VolumeA = (int)MathF.Round(_volumeA.Value),
+            VolumeB = (int)MathF.Round(_volumeB.Value),
+            DelayMsA = (int)MathF.Round(_delayA.Value),
+            DelayMsB = (int)MathF.Round(_delayB.Value),
+            MutedA = _mutedA,
+            MutedB = _mutedB,
+            ThemePreference = _themePreference,
+        };
+
+        AppSettingsStore.TrySave(snapshot, _settingsDirectoryOverride);
+    }
+
+    private void ShowLiveToast(string message, NoticeKind kind = NoticeKind.Info, double timeout = 2.6)
+    {
+        if (!IsHeadless)
+        {
+            _toasts.Show(message, kind, timeout: timeout);
+        }
     }
 
     private void ClearStoppedErrorState()
@@ -914,9 +1187,17 @@ public sealed partial class DualAudioApp : App
     }
 
     [Command]
+    private void ToastChanged()
+    {
+        // ToastState handles dismissal & timeout transitions internally.
+    }
+
+    [Command]
     private void ToggleTheme()
     {
-        Theme = Colors.IsDark ? DualAudioTheme.Light : DualAudioTheme.Dark;
+        ApplyThemePreference(Colors.IsDark ? "light" : "dark");
+        _settingsDirty = true;
+        SaveSettingsIfEnabled();
     }
 
     [Command]
@@ -925,13 +1206,42 @@ public sealed partial class DualAudioApp : App
         ClearStoppedErrorState();
         RefreshDevicesInternal(selectInitialDefaults: false);
         _router.NotifyDevicesChanged();
+        ShowLiveToast($"Audio devices refreshed ({_devices.Count} available)", NoticeKind.Info, timeout: 2.2);
     }
 
     [Command]
     private void SystemDevicesChanged()
     {
+        IReadOnlyList<AudioDeviceInfo> previous = _devices;
         RefreshDevicesInternal(selectInitialDefaults: false);
         _router.NotifyDevicesChanged();
+        NotifyDeviceHotplugToast(previous, _devices);
+    }
+
+    private void NotifyDeviceHotplugToast(IReadOnlyList<AudioDeviceInfo> previous, IReadOnlyList<AudioDeviceInfo> current)
+    {
+        if (IsHeadless)
+        {
+            return;
+        }
+
+        for (int i = 0; i < current.Count; i++)
+        {
+            if (FindDeviceIndex(previous, current[i].Id) < 0)
+            {
+                ShowLiveToast($"Connected: {current[i].FriendlyName}", NoticeKind.Success, timeout: 3.0);
+                return;
+            }
+        }
+
+        for (int i = 0; i < previous.Count; i++)
+        {
+            if (FindDeviceIndex(current, previous[i].Id) < 0)
+            {
+                ShowLiveToast($"Disconnected: {previous[i].FriendlyName}", NoticeKind.Warning, timeout: 3.0);
+                return;
+            }
+        }
     }
 
     [Command]
@@ -951,6 +1261,11 @@ public sealed partial class DualAudioApp : App
 
         _status = latest;
         _errorMessage = latest.ErrorMessage;
+        if (!_status.IsRunning)
+        {
+            ResetWaveformToIdle();
+        }
+
         SyncTrayState();
     }
 
@@ -962,7 +1277,10 @@ public sealed partial class DualAudioApp : App
             _errorMessage = null;
             _router.Stop();
             _status = _router.Status;
+            ResetWaveformToIdle();
             SyncTrayState();
+            SaveSettingsIfEnabled();
+            ShowLiveToast("Routing stopped", NoticeKind.Info, timeout: 2.0);
             return;
         }
 
@@ -989,7 +1307,19 @@ public sealed partial class DualAudioApp : App
         _router.Start(sourceId, outputA, outputB);
         _status = _router.Status;
         _errorMessage = _status.ErrorMessage;
+
+        if (_status.IsRunning)
+        {
+            if (IsHeadless)
+            {
+                _waveformSeries.Set(HeadlessLiveWave);
+            }
+
+            ShowLiveToast(_status.StatusText, NoticeKind.Success, timeout: 2.4);
+        }
+
         SyncTrayState();
+        SaveSettingsIfEnabled();
     }
 
     [Command]
@@ -1044,80 +1374,137 @@ public sealed partial class DualAudioApp : App
     }
 
     [Command]
-    private void SourceDeviceChanged() => ClearStoppedErrorState();
+    private void SourceDeviceChanged()
+    {
+        ClearStoppedErrorState();
+        _settingsDirty = true;
+        SaveSettingsIfEnabled();
+    }
 
     [Command]
-    private void OutputADeviceChanged() => ClearStoppedErrorState();
+    private void OutputADeviceChanged()
+    {
+        ClearStoppedErrorState();
+        _settingsDirty = true;
+        SaveSettingsIfEnabled();
+    }
 
     [Command]
-    private void OutputBDeviceChanged() => ClearStoppedErrorState();
+    private void OutputBDeviceChanged()
+    {
+        ClearStoppedErrorState();
+        _settingsDirty = true;
+        SaveSettingsIfEnabled();
+    }
 
     [Command]
-    private void OutputAVolumeChanged() => PushOutputASettings(refreshStatus: false);
+    private void OutputAVolumeChanged()
+    {
+        _settingsDirty = true;
+        PushOutputASettings(refreshStatus: false);
+    }
 
     [Command]
-    private void OutputBVolumeChanged() => PushOutputBSettings(refreshStatus: false);
+    private void OutputBVolumeChanged()
+    {
+        _settingsDirty = true;
+        PushOutputBSettings(refreshStatus: false);
+    }
 
     [Command]
-    private void OutputADelayChanged() => PushOutputASettings(refreshStatus: false);
+    private void OutputADelayChanged()
+    {
+        _settingsDirty = true;
+        PushOutputASettings(refreshStatus: false);
+    }
 
     [Command]
-    private void OutputBDelayChanged() => PushOutputBSettings(refreshStatus: false);
+    private void OutputBDelayChanged()
+    {
+        _settingsDirty = true;
+        PushOutputBSettings(refreshStatus: false);
+    }
 
     [Command]
     private void NudgeDelayADown()
     {
         _delayA.Value = Math.Clamp(_delayA.Value - DelayStepMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        _settingsDirty = true;
         PushOutputASettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void NudgeDelayAUp()
     {
         _delayA.Value = Math.Clamp(_delayA.Value + DelayStepMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        _settingsDirty = true;
         PushOutputASettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void ResetDelayA()
     {
         _delayA.Value = 0f;
+        _settingsDirty = true;
         PushOutputASettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void NudgeDelayBDown()
     {
         _delayB.Value = Math.Clamp(_delayB.Value - DelayStepMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        _settingsDirty = true;
         PushOutputBSettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void NudgeDelayBUp()
     {
         _delayB.Value = Math.Clamp(_delayB.Value + DelayStepMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        _settingsDirty = true;
         PushOutputBSettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void ResetDelayB()
     {
         _delayB.Value = 0f;
+        _settingsDirty = true;
         PushOutputBSettings(refreshStatus: false);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void ToggleMuteA()
     {
+        if (GetSelectedOutputId(_outputASelect) == null)
+        {
+            return;
+        }
+
         _mutedA = !_mutedA;
+        _settingsDirty = true;
         PushOutputASettings(refreshStatus: true);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
     private void ToggleMuteB()
     {
+        if (GetSelectedOutputId(_outputBSelect) == null)
+        {
+            return;
+        }
+
         _mutedB = !_mutedB;
+        _settingsDirty = true;
         PushOutputBSettings(refreshStatus: true);
+        SaveSettingsIfEnabled();
     }
 
     [Command]
