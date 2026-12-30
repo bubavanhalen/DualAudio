@@ -1,9 +1,9 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
-    <TargetFramework>net11.0-windows</TargetFramework>
+    <TargetFramework>net11.0</TargetFramework>
     <LangVersion>latest</LangVersion>
-    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <PublishAot>true</PublishAot>
@@ -13,12 +13,16 @@
     <WarningsNotAsErrors>NU1901;NU1902;NU1903;NU1904</WarningsNotAsErrors>
     <AssemblyTitle>DualAudio</AssemblyTitle>
     <Product>DualAudio</Product>
-    <Description>Route system audio simultaneously to two Bluetooth headphones using WASAPI Loopback and CushtyUI.</Description>
-    <Version>0.2.0</Version>
+    <Description>Cross-platform Native AOT desktop app routing system audio simultaneously to two Bluetooth headphones with native system tray support.</Description>
+    <Version>0.3.0</Version>
   </PropertyGroup>
 
   <ItemGroup>
     <PackageReference Include="CushtyUI" Version="0.2.3" />
     <PackageReference Include="NAudio.Wasapi" Version="3.5.0-preview.1" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="DualAudio.Tests" />
   </ItemGroup>
 </Project>

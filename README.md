@@ -1,56 +1,52 @@
 # DualAudio
 
-A lightweight Windows desktop application written in C# (**.NET 11**, **Native AOT**) that captures system audio via **WASAPI Loopback** and routes it simultaneously to **two independent Bluetooth headphones** (e.g., AirPods + Pixel Buds) with per-output volume, mute, format normalization, and manual latency sync alignment.
+A lightweight, cross-platform desktop application written in C# (**.NET 11**, **Native AOT**) that captures system audio and routes it simultaneously to **two independent Bluetooth headphones** (e.g., AirPods + Pixel Buds) with per-output volume, mute, format normalization, manual latency sync alignment (`0–300 ms`), and a **native System Tray / Menu Bar icon and context menu** on **Windows, Linux, and macOS**.
 
-Built with [**CushtyUI `0.2.3`**](https://github.com/Geevo/CushtyUI) (GPU-drawn, zero-reflection C# UI) and [**NAudio.Wasapi `3.5.0-preview.1`**](https://github.com/naudio/NAudio) (source-generated COM interop, Native AOT compatible, hidden from Volume Mixer). No custom kernel driver required.
+Built with [**CushtyUI `0.2.3`**](https://github.com/Geevo/CushtyUI) (GPU-drawn, zero-reflection C# UI), [**NAudio.Wasapi `3.5.0-preview.1`**](https://github.com/naudio/NAudio) on Windows, **PipeWire / PulseAudio (`libpulse-simple`)** on Linux, and **CoreAudio / AudioToolbox** on macOS.
 
 ## Features
 
-- **WASAPI Loopback Capture:** Captures PCM/IEEE-float system audio from any active Windows render endpoint (for example, an unused HDMI monitor output or [VB-Cable](https://vb-audio.com/Cable/)) using polling sync, MMCSS `"Pro Audio"` thread priority, and `WithHiddenFromVolumeMixer()`.
-- **Dual Independent Output Pipelines:** Duplicates the captured stream simultaneously to **Output A** and **Output B**.
-- **SIMD Format Normalization:** Hardware-vectorized (`Vector<T>` / `Vector128<float>` / `Vector256<float>`) PCM16/PCM32 decoding, zero-copy Float32 passthrough, mono/stereo/5.1/7.1 channel remapping, and a custom 256-phase Kaiser-windowed polyphase sinc resampler (`SimdSincResampler`, e.g., 48 kHz → 44.1 kHz AirPods + 48 kHz Pixel Buds, or 16 kHz mono HFP).
-- **Independent Software Gain & Mute:** SIMD-accelerated software gain (`0%–150%` / `0.0–1.5`, default `100%`) with branchless soft clamping, smooth click-free ramping, and independent mute toggles per output.
-- **Manual Bluetooth Sync Offset (`0–300 ms`):** Power-of-2 bitmask circular delay ring buffer per output with click-free live adjustment, underrun re-priming across pause/resume, and clock-drift protection.
-- **Zero-Allocation Hot Paths:** `0 B` allocated and `0` GC collections across steady-state capture decode, channel remapping, ring-buffer read/write, SIMD polyphase sinc resampling, SIMD gain/clamp, live volume/delay slider updates, and CushtyUI `Render()` frames.
-- **Disconnect / Reconnect Resilience:** Watches Windows Core Audio endpoint notifications (`MMDeviceNotificationClient`), keeps the surviving output active if one earbud drops, surfaces clear status/error messages, and automatically attempts recovery when the device reconnects.
+- **Native System Tray / Menu Bar Integration:**
+  - **Windows:** Taskbar notification area icon (`Shell_NotifyIconW`) + native context menu, live emerald/blue icon indicator, Explorer restart recovery, and close-to-tray support.
+  - **macOS:** Top-right Menu Bar status item (`NSStatusBar`) + dynamic `NSMenu` + hide/restore window.
+  - **Linux:** AppIndicator3 (`libayatana-appindicator3` / `libappindicator3`) with automatic `GtkStatusIcon` fallback + GTK3 menu + X11/Wayland hide/restore.
+  - Tray menu controls: **Open / Hide DualAudio**, live status display, **Start / Stop Routing**, **Mute Output A**, **Mute Output B**, **Refresh Devices**, and **Quit DualAudio**.
+- **Cross-Platform Audio Engines (Shared Zero-Allocation DSP Core):**
+  - **Windows:** WASAPI Loopback (`WasapiRecorderBuilder` + `WithHiddenFromVolumeMixer()` + `WasapiPlayerBuilder`).
+  - **Linux:** PipeWire / PulseAudio sink `.monitor` loopback capture + dual output streams via `libpulse-simple`.
+  - **macOS:** CoreAudio / AudioToolbox (`AudioQueue`) loopback capture (e.g., BlackHole 2ch) + dual output streams.
+- **SIMD Format Normalization & Polyphase Sinc Resampling:** Hardware-vectorized (`Vector<T>` / `Vector128<float>` / `Vector256<float>`) PCM16/PCM32 decoding, mono/stereo/5.1/7.1 channel remapping, and custom 256-phase Kaiser-windowed sinc resampling (`SimdSincResampler`).
+- **Independent Gain (`0–150%`), Mute & Manual Sync Delay (`0–300 ms`):** Power-of-2 bitmask circular ring buffer per output with click-free live adjustments, underrun re-priming, and clock-drift protection.
+- **Zero-Allocation Hot Paths:** `0 B` allocated and `0` GC collections across steady-state capture, resampling, gain/clamp, live slider updates, and CushtyUI `Render()` / steady-state commands.
 
-## Quick Usage (Windows)
+## Quick Usage
 
-1. Set your Windows default playback device to a loopback source that isn't one of your headphones (e.g., **VB-Cable Input** or an unused **HDMI monitor audio** device).
-2. Launch `DualAudio.exe`.
-3. Select that playback endpoint as **Source Device** (click **Refresh** after connecting Bluetooth headphones).
-4. Pick your two Bluetooth headphones under **Output A** and **Output B**.
-5. Click **Start Routing**.
-6. Adjust **Volume** (`0–150%`), **Sync Delay** (`0–300 ms`), and **Mute** live while audio plays to align both headphones.
+### Windows
+1. Set your Windows default playback device to a silent loopback source (e.g., [VB-Cable](https://vb-audio.com/Cable/) `CABLE Input` or an unused HDMI monitor output).
+2. Run `DualAudio.exe`, choose Source + Output A & Output B, and click **Start Routing**.
+3. Clicking `X` minimizes DualAudio to the bottom-right system tray while audio continues seamlessly; right-click the tray icon for quick controls or **Quit DualAudio**.
 
-## Architecture
+### Linux (PipeWire / PulseAudio)
+1. Ensure `pipewire-pulse` (or PulseAudio) and `pactl` are available (preinstalled on Ubuntu, Fedora, etc.); optionally install `libayatana-appindicator3-1` for GNOME/KDE tray indicator support.
+2. Pick any playback sink as **Source Device** (DualAudio captures its `.monitor` stream automatically) and select your two Bluetooth sinks as **Output A** and **Output B**.
 
-- [`DeviceService`](src/DualAudio/Audio/DeviceService.cs): Enumerates active WASAPI render endpoints (`MMDeviceEnumerator`) and subscribes to Windows Core Audio hot-plug/state notifications (`MMDeviceNotificationClient`).
-- [`AudioRouter`](src/DualAudio/Audio/AudioRouter.cs): Captures system audio via `WasapiRecorderBuilder`, normalizes packets into reusable float buffers via `AudioFormatNormalizer`, fans samples out lock-free to Output A & Output B, and handles disconnect recovery and deterministic COM disposal.
-- [`BufferedOutputPipeline`](src/DualAudio/Audio/BufferedOutputPipeline.cs): Implements zero-copy `IWaveProvider.Read(Span<byte>)` for `WasapiPlayer`, combining channel remapping, `DelayRingBuffer`, `SimdSincResampler`, and SIMD-accelerated gain/mute.
-- [`SimdSincResampler`](src/DualAudio/Audio/SimdSincResampler.cs): Contiguous de-interleaved 256-phase Kaiser-windowed sinc resampler vectorized with `Vector128<float>` / `Vector256<float>` for zero-allocation sample-rate conversion.
-- [`DelayRingBuffer`](src/DualAudio/Audio/DelayRingBuffer.cs): Power-of-2 bitmask circular float buffer providing `0–300 ms` manual sync offset, micro-crossfaded live delay adjustment, underrun re-priming, and clock-drift protection.
-- [`DualAudioApp`](src/DualAudio/UI/DualAudioApp.cs): Compact single-window CushtyUI interface with value-type status snapshots (`readonly record struct`), responsive side-by-side / stacked output cards, and pinned transport bar.
-- [`DualAudio.Benchmarks`](perf/DualAudio.Benchmarks/Program.cs): Native AOT performance and hard zero-allocation (`0 B`) verification suite.
+### macOS
+1. Install [BlackHole 2ch](https://existential.audio/blackhole/) (`brew install blackhole-2ch`) and set **BlackHole 2ch** as your macOS output device.
+2. Run `DualAudio`, select **BlackHole 2ch** as Source Device and your two Bluetooth headphones as Output A & Output B, and control it directly from the macOS Menu Bar icon.
 
-## Build, Benchmark, Verify & Publish
-
-Requires the **.NET 11 SDK** (pinned via `global.json`) and Visual Studio C++ Build Tools on Windows for Native AOT publishing.
+## Build, Benchmark, Verify & Publish (.NET 11)
 
 ```bash
-# Build with warnings as errors (.NET 11)
+# Build all projects with zero warnings
 dotnet build DualAudio.slnx -c Release
 
-# Run audio DSP and CushtyUI headless UI tests (xUnit v3)
+# Run all unit, DSP, tray, and headless UI tests (xUnit v3)
 dotnet run --project tests/DualAudio.Tests/DualAudio.Tests.csproj -c Release
 
-# Run Native AOT performance & zero-allocation DSP benchmarks
-dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r win-x64 -o publish/perf-win-x64
-./publish/perf-win-x64/DualAudio.Benchmarks.exe
-
-# Publish a single Native AOT Windows x64 executable
+# Publish Native AOT executable (pick win-x64, linux-x64, or osx-arm64)
 dotnet publish src/DualAudio/DualAudio.csproj -c Release -r win-x64 -o publish/win-x64
 
-# Run CushtyUI headless layout, contrast, accessibility & allocation checks on the published binary
-./publish/win-x64/DualAudio.exe --headless -c 'check; sweep; alloc click "Start Routing" button; alloc click "Mute Output A" switch; alloc click "Stop Routing" button; shot dualaudio.png'
+# Run Native AOT DSP perf & zero-allocation benchmarks
+dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r win-x64 -o publish/perf-win-x64
+./publish/perf-win-x64/DualAudio.Benchmarks.exe
 ```

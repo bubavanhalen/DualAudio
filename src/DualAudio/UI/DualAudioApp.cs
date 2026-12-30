@@ -1,10 +1,11 @@
 using DualAudio.Audio;
+using DualAudio.Tray;
 
 namespace DualAudio.UI;
 
 /// <summary>
-/// Clean, compact single-window CushtyUI frontend for DualAudio.
-/// Completely decoupled from WASAPI via <see cref="IAudioDeviceService"/> and <see cref="IAudioRouter"/>.
+/// Clean, compact single-window CushtyUI frontend for DualAudio with native cross-platform
+/// System Tray / Menu Bar integration (Windows, Linux, macOS) and close-to-tray support.
 /// </summary>
 public sealed partial class DualAudioApp : App
 {
@@ -12,8 +13,15 @@ public sealed partial class DualAudioApp : App
     private const int OutputACardId = 10;
     private const int OutputBCardId = 20;
 
+    private static readonly string SourceHintText = OperatingSystem.IsMacOS()
+        ? "Choose a virtual loopback device to capture system audio (e.g., BlackHole 2ch)."
+        : OperatingSystem.IsLinux()
+            ? "Choose a PipeWire/PulseAudio playback sink to capture via its loopback monitor."
+            : "Choose the playback endpoint to capture via WASAPI Loopback (e.g., VB-Cable or an unused HDMI output).";
+
     private readonly IAudioDeviceService _deviceService;
     private readonly IAudioRouter _router;
+    private readonly ITrayService _trayService;
 
     private readonly SelectState _sourceSelect = new(0);
     private readonly SelectState _outputASelect = new(0);
@@ -33,6 +41,9 @@ public sealed partial class DualAudioApp : App
 
     private bool _mutedA;
     private bool _mutedB;
+    private bool _isWindowVisible = true;
+    private bool _quitRequested;
+
     private readonly Lock _statusSync = new();
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
     private RouterStatusSnapshot _pendingStatus;
@@ -40,17 +51,35 @@ public sealed partial class DualAudioApp : App
     private string? _errorMessage;
     private bool _disposed;
 
-    public DualAudioApp(IAudioDeviceService deviceService, IAudioRouter router)
+    public DualAudioApp(
+        IAudioDeviceService deviceService,
+        IAudioRouter router,
+        ITrayService? trayService = null)
     {
         _deviceService = deviceService ?? throw new ArgumentNullException(nameof(deviceService));
         _router = router ?? throw new ArgumentNullException(nameof(router));
+        _trayService = trayService ?? new NoOpTrayService();
     }
 
     protected override void Started(UiContext ui)
     {
         _deviceService.DevicesChanged += OnSystemDevicesChanged;
         _router.StatusChanged += OnRouterStatusChanged;
+        _trayService.CommandInvoked += OnTrayCommand;
+
         RefreshDevicesInternal(selectInitialDefaults: true);
+        _trayService.Start(Window.Native, BuildTrayState());
+    }
+
+    public override bool OnCloseRequested(UiContext ui, CloseReason reason)
+    {
+        if (_quitRequested || reason is CloseReason.Shutdown or CloseReason.LogOff || !_trayService.IsActive)
+        {
+            return true;
+        }
+
+        HideWindowToTray();
+        return false;
     }
 
     public override void OnClosed(UiContext ui)
@@ -61,11 +90,14 @@ public sealed partial class DualAudioApp : App
         }
 
         _disposed = true;
+        _trayService.CommandInvoked -= OnTrayCommand;
         _deviceService.DevicesChanged -= OnSystemDevicesChanged;
         _router.StatusChanged -= OnRouterStatusChanged;
+
         _router.Stop();
         _router.Dispose();
         _deviceService.Dispose();
+        _trayService.Dispose();
     }
 
     protected override void Render()
@@ -159,7 +191,7 @@ public sealed partial class DualAudioApp : App
         using (Card().Pad(14).Gap(8))
         {
             Text("Source Device").Heading().Bold();
-            Text("Choose the playback endpoint to capture via WASAPI Loopback (e.g., VB-Cable or an unused HDMI output).")
+            Text(SourceHintText)
                 .Small()
                 .Muted()
                 .Wrap();
@@ -329,6 +361,11 @@ public sealed partial class DualAudioApp : App
                 Box().Decorative().Size(10).Fill(dotColor).Pill();
                 Text(_status.StatusText).Small().Bold().Grow().Wrap();
             }
+
+            if (_trayService.IsActive)
+            {
+                Button("Hide to Tray", HideToTrayCommand, ButtonKind.Standard);
+            }
         }
     }
 
@@ -379,6 +416,7 @@ public sealed partial class DualAudioApp : App
 
         _status = latest;
         _errorMessage = latest.ErrorMessage;
+        SyncTrayState();
     }
 
     [Command]
@@ -389,6 +427,7 @@ public sealed partial class DualAudioApp : App
             _errorMessage = null;
             _router.Stop();
             _status = _router.Status;
+            SyncTrayState();
             return;
         }
 
@@ -415,6 +454,58 @@ public sealed partial class DualAudioApp : App
         _router.Start(sourceId, outputA, outputB);
         _status = _router.Status;
         _errorMessage = _status.ErrorMessage;
+        SyncTrayState();
+    }
+
+    [Command]
+    private void HideToTray() => HideWindowToTray();
+
+    [Command]
+    private void HandleTrayCommand(int commandCode)
+    {
+        switch ((TrayCommand)commandCode)
+        {
+            case TrayCommand.ToggleWindow:
+                if (_isWindowVisible)
+                {
+                    HideWindowToTray();
+                }
+                else
+                {
+                    RestoreWindowFromTray();
+                }
+
+                break;
+
+            case TrayCommand.ShowWindow:
+                RestoreWindowFromTray();
+                break;
+
+            case TrayCommand.HideWindow:
+                HideWindowToTray();
+                break;
+
+            case TrayCommand.ToggleRouting:
+                ToggleRouting();
+                break;
+
+            case TrayCommand.ToggleMuteA:
+                ToggleMuteA();
+                break;
+
+            case TrayCommand.ToggleMuteB:
+                ToggleMuteB();
+                break;
+
+            case TrayCommand.RefreshDevices:
+                RefreshDevices();
+                break;
+
+            case TrayCommand.Quit:
+                _quitRequested = true;
+                Window.Close();
+                break;
+        }
     }
 
     [Command]
@@ -467,6 +558,29 @@ public sealed partial class DualAudioApp : App
         _errorMessage = null;
     }
 
+    private void HideWindowToTray()
+    {
+        if (!_trayService.SetWindowVisible(Window.Native, visible: false))
+        {
+            Window.Minimize();
+        }
+
+        _isWindowVisible = false;
+        SyncTrayState();
+    }
+
+    private void RestoreWindowFromTray()
+    {
+        if (!_trayService.SetWindowVisible(Window.Native, visible: true))
+        {
+            Window.State = WindowState.Normal;
+        }
+
+        Window.Raise();
+        _isWindowVisible = true;
+        SyncTrayState();
+    }
+
     private void PushOutputASettings(bool refreshStatus)
     {
         _router.UpdateOutputA(
@@ -477,6 +591,7 @@ public sealed partial class DualAudioApp : App
         if (refreshStatus)
         {
             _status = _router.Status;
+            SyncTrayState();
         }
     }
 
@@ -490,6 +605,24 @@ public sealed partial class DualAudioApp : App
         if (refreshStatus)
         {
             _status = _router.Status;
+            SyncTrayState();
+        }
+    }
+
+    private void SyncTrayState() => _trayService.UpdateState(BuildTrayState());
+
+    private TrayState BuildTrayState() => new(
+        IsRunning: _status.IsRunning,
+        IsWindowVisible: _isWindowVisible,
+        IsOutputAMuted: _mutedA,
+        IsOutputBMuted: _mutedB,
+        StatusText: _status.StatusText);
+
+    private void OnTrayCommand(TrayCommand command)
+    {
+        if (!_disposed)
+        {
+            Post(HandleTrayCommandCommand((int)command));
         }
     }
 

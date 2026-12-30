@@ -1,4 +1,4 @@
-name: Build, Test, Perf & Publish (.NET 11 Windows Native AOT)
+name: Build, Test, Perf & Publish (.NET 11 Win / Linux / macOS Native AOT)
 
 on:
   push:
@@ -15,8 +15,21 @@ env:
   DOTNET_CLI_TELEMETRY_OPTOUT: "1"
 
 jobs:
-  windows-aot:
-    runs-on: windows-latest
+  build-test-publish:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            rid: win-x64
+            ext: .exe
+          - os: ubuntu-latest
+            rid: linux-x64
+            ext: ""
+          - os: macos-latest
+            rid: osx-arm64
+            ext: ""
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults:
       run:
@@ -29,26 +42,33 @@ jobs:
         with:
           dotnet-version: 11.0.x
 
+      - name: Install Linux Native AOT & headless Vulkan dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq clang zlib1g-dev mesa-vulkan-drivers libfontconfig1 fonts-noto-core
+          echo "VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" >> "$GITHUB_ENV"
+
       - name: Build solution (.NET 11, zero warnings)
         run: dotnet build DualAudio.slnx -c Release
 
       - name: Run unit and headless UI tests (xUnit v3)
         run: dotnet run --project tests/DualAudio.Tests/DualAudio.Tests.csproj -c Release --no-build
 
-      - name: Publish single-file Native AOT app (win-x64)
+      - name: Publish single-file Native AOT app (${{ matrix.rid }})
         run: |
-          dotnet publish src/DualAudio/DualAudio.csproj -c Release -r win-x64 -o publish/win-x64
-          ls -lh publish/win-x64
+          dotnet publish src/DualAudio/DualAudio.csproj -c Release -r ${{ matrix.rid }} -o publish/${{ matrix.rid }}
+          ls -lh publish/${{ matrix.rid }}
 
-      - name: Publish and run Native AOT DSP perf & allocation benchmarks (win-x64)
+      - name: Publish and run Native AOT DSP perf & allocation benchmarks (${{ matrix.rid }})
         run: |
-          dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r win-x64 -o publish/perf-win-x64
-          ./publish/perf-win-x64/DualAudio.Benchmarks.exe | tee perf-windows-aot.txt
+          dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r ${{ matrix.rid }} -o publish/perf-${{ matrix.rid }}
+          ./publish/perf-${{ matrix.rid }}/DualAudio.Benchmarks${{ matrix.ext }} | tee perf-${{ matrix.rid }}.txt
 
       - name: Run CushtyUI headless & allocation verification on Native AOT executable
         run: |
-          ./publish/win-x64/DualAudio.exe --headless -c 'check; sweep; click "Start Routing" button; check; click "Mute Output A" switch; check; click "Mute Output A" switch; click "Output A Volume" slider; key right; key left; click "Output A Sync Delay" slider; key right; key left; click "Stop Routing" button; check; alloc click "Start Routing" button; alloc click "Mute Output A" switch; alloc click "Mute Output A" switch; alloc click "Output A Volume" slider; alloc key right; alloc key left; alloc click "Output A Sync Delay" slider; alloc key right; alloc key left; alloc click "Stop Routing" button; shot dualaudio.png' | tee headless.txt
-          if grep -E "problem\(s\)|error:" headless.txt || ! grep -q "no problems" headless.txt; then
+          ./publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }} --headless -c 'check; sweep; click "Start Routing" button; check; click "Mute Output A" switch; check; click "Mute Output A" switch; click "Output A Volume" slider; key right; key left; click "Output A Sync Delay" slider; key right; key left; click "Stop Routing" button; check; alloc click "Start Routing" button; alloc click "Mute Output A" switch; alloc click "Mute Output A" switch; alloc click "Output A Volume" slider; alloc key right; alloc key left; alloc click "Output A Sync Delay" slider; alloc key right; alloc key left; alloc click "Stop Routing" button; shot dualaudio-${{ matrix.rid }}.png' | tee headless-${{ matrix.rid }}.txt
+          if grep -E "problem\(s\)|error:" headless-${{ matrix.rid }}.txt || ! grep -q "no problems" headless-${{ matrix.rid }}.txt; then
             echo "Headless verification reported issues!"
             exit 1
           fi
@@ -57,10 +77,10 @@ jobs:
         uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: DualAudio-net11-win-x64-aot
+          name: DualAudio-net11-${{ matrix.rid }}-aot
           path: |
-            publish/win-x64/DualAudio.exe
-            perf-windows-aot.txt
-            dualaudio.png
-            headless.txt
+            publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }}
+            perf-${{ matrix.rid }}.txt
+            dualaudio-${{ matrix.rid }}.png
+            headless-${{ matrix.rid }}.txt
           if-no-files-found: ignore
