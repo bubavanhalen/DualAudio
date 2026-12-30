@@ -5,9 +5,10 @@ using DualAudio.Tray;
 namespace DualAudio.UI;
 
 /// <summary>
-/// Frameless Windows 11 Fluent / Studio Glass frontend for DualAudio featuring seamless DesktopBlur
-/// Mica chrome, GPU Frosted Glass cards, ambient studio light blooms, live 7-bar acoustic visualizer,
-/// symmetrical signal-flow pulses, sculptural RingArc volume dials, and zero-allocation steady frames.
+/// Native Windows 11 Settings-aligned Fluent frontend for DualAudio: frameless Mica translucency,
+/// subtle light-lifted translucent cards with hairline inner dividers, top action header (zero dead
+/// space on tall or snapped windows), live 7-bar acoustic visualizer, GPU signal-flow pulses,
+/// spring-driven RingArc volume dials, and 0 B steady-state allocations.
 /// </summary>
 public sealed partial class DualAudioApp : App
 {
@@ -17,7 +18,6 @@ public sealed partial class DualAudioApp : App
     private const int DelayStepMs = 10;
     private const double MeterPollIntervalSeconds = 0.05;
 
-    // Harmonic bar weights for the 7-bar acoustic visualizer (symmetrical studio curve).
     private static readonly float[] VisualizerWeights = [0.38f, 0.70f, 0.96f, 1.00f, 0.88f, 0.64f, 0.34f];
     private static readonly float[] VisualizerPeriods = [1.20f, 0.95f, 0.82f, 0.76f, 0.88f, 1.02f, 1.28f];
 
@@ -121,17 +121,15 @@ public sealed partial class DualAudioApp : App
 
         DualAudioColors palette = Colors.App<DualAudioColors>();
         bool stackedOutputs = Below(680);
-        bool compactChrome = Below(540);
-        float orbSize = ByWidth(580, 170f, 260f);
+        bool compactChrome = Below(560);
 
         RenderUnifiedTitleBar(palette, compactChrome);
 
-        using (Content("DualAudio").PadX(compactChrome ? 14 : 20).PadTop(6).PadBottom(16).Gap(14))
+        using (Content("DualAudio").PadX(compactChrome ? 14 : 24).PadTop(8).PadBottom(18).Gap(14))
         {
-            // Soft ambient studio light blooms floating behind the GPU Frosted Glass cards.
-            RenderAmbientBlooms(palette, orbSize);
+            RenderPageHeader(palette, compactChrome);
 
-            using (Column().Grow().Gap(14).ScrollY())
+            using (Column().Grow().Gap(12).ScrollY())
             {
                 if (_errorMessage != null)
                 {
@@ -139,11 +137,11 @@ public sealed partial class DualAudioApp : App
                         .Animate(DualAudioTheme.SpringSnappy);
                 }
 
-                RenderSourceStage(palette, compactChrome);
+                RenderSourceCard(palette, compactChrome);
 
-                using (Row().Gap(14).Direction(stackedOutputs ? Axis.Column : Axis.Row))
+                using (Row().Gap(12).Direction(stackedOutputs ? Axis.Column : Axis.Row))
                 {
-                    RenderOutputPod(
+                    RenderOutputCard(
                         key: OutputACardId,
                         title: "Output A",
                         deviceFieldLabel: "Output A Device",
@@ -174,7 +172,7 @@ public sealed partial class DualAudioApp : App
                         resetDelay: ResetDelayACommand,
                         toggleMute: ToggleMuteACommand);
 
-                    RenderOutputPod(
+                    RenderOutputCard(
                         key: OutputBCardId,
                         title: "Output B",
                         deviceFieldLabel: "Output B Device",
@@ -206,44 +204,7 @@ public sealed partial class DualAudioApp : App
                         toggleMute: ToggleMuteBCommand);
                 }
             }
-
-            RenderFooterActionBar(palette, compactChrome);
         }
-    }
-
-    private void RenderAmbientBlooms(DualAudioColors palette, float orbSize)
-    {
-        bool isLive = _status.IsRunning;
-
-        ColorF leftGlow = _mutedA && GetSelectedOutputId(_outputASelect) != null
-            ? palette.AmbientMuted
-            : isLive
-                ? palette.AmbientLeftLive
-                : palette.AmbientLeftIdle;
-
-        ColorF rightGlow = _mutedB && GetSelectedOutputId(_outputBSelect) != null
-            ? palette.AmbientMuted
-            : isLive
-                ? palette.AmbientRightLive
-                : palette.AmbientRightIdle;
-
-        Box(id: "ambient-orb-left")
-            .Decorative()
-            .HitTest(false)
-            .Pin(Align.Start, Align.Start, 10, 4)
-            .Size(orbSize)
-            .Pill()
-            .RadialGradient(leftGlow, ColorF.Transparent, RadialExtent.Edges)
-            .PaintSpring(DualAudioTheme.SpringAmbient);
-
-        Box(id: "ambient-orb-right")
-            .Decorative()
-            .HitTest(false)
-            .Pin(Align.End, Align.Start, -10, 4)
-            .Size(orbSize)
-            .Pill()
-            .RadialGradient(rightGlow, ColorF.Transparent, RadialExtent.Edges)
-            .PaintSpring(DualAudioTheme.SpringAmbient);
     }
 
     private void RenderUnifiedTitleBar(DualAudioColors palette, bool compact)
@@ -256,18 +217,17 @@ public sealed partial class DualAudioApp : App
 
             Icon(isLive ? DualAudioIcons.BrandMarkLive : DualAudioIcons.BrandMarkIdle, id: "brand-mark")
                 .Decorative()
-                .Size(18)
+                .Size(16)
                 .Morph("brand-mark")
                 .Animate(DualAudioTheme.SpringSnappy);
 
-            Text("DualAudio").Small().Bold().LetterSpacing(-0.2f).Ellipsis();
+            Text("DualAudio").Caption().Muted().Ellipsis();
 
-            // Quiet in standby; reveals a refined live emerald pill only when actively routing.
             if (isLive && !compact)
             {
                 using (Row(id: "title-live-pill")
-                    .PadX(8)
-                    .PadY(2)
+                    .PadX(7)
+                    .PadY(1)
                     .Gap(5)
                     .ItemsCenter()
                     .Pill()
@@ -276,17 +236,16 @@ public sealed partial class DualAudioApp : App
                 {
                     Box()
                         .Decorative()
-                        .Size(6)
+                        .Size(5)
                         .Pill()
                         .Fill(palette.Live)
                         .Loop(LoopKind.Bounce, 1.4f);
 
-                    Text("LIVE")
+                    Text("Live")
                         .Caption()
                         .Bold()
-                        .LetterSpacing(0.6f)
                         .TextColor(palette.LiveText)
-                        .Loop(LoopKind.Shimmer, 2.2f, from: 0.65f);
+                        .Loop(LoopKind.Shimmer, 2.4f, from: 0.65f);
                 }
             }
 
@@ -306,61 +265,151 @@ public sealed partial class DualAudioApp : App
         }
     }
 
-    private void RenderSourceStage(DualAudioColors palette, bool compact)
+    private void RenderPageHeader(DualAudioColors palette, bool compact)
     {
         bool isLive = _status.IsRunning;
-        ColorF cardBorder = isLive ? palette.Live.WithAlpha(0.28f) : palette.CardBorder;
+        bool canStart = _devices.Count > 0
+            && (GetSelectedOutputId(_outputASelect) != null || GetSelectedOutputId(_outputBSelect) != null);
+        ColorF dotColor = GetStatusDotColor(palette, canStart);
 
-        using (Column(id: "source-stage")
-            .Radius(16)
-            .Glass(palette.HeroGlass)
+        int delayDelta = Math.Abs((int)MathF.Round(_delayA.Value) - (int)MathF.Round(_delayB.Value));
+        int activeOutputs = (GetSelectedOutputId(_outputASelect) != null ? 1 : 0)
+            + (GetSelectedOutputId(_outputBSelect) != null ? 1 : 0);
+
+        using (Row(id: "page-header")
+            .Gap(12)
+            .ItemsCenter()
+            .WrapItems())
+        {
+            // Left: Windows 11 Settings-style page title + calm inline status line
+            using (Column().MinWidth(0).Grow().Gap(3))
+            {
+                Text("DualAudio").Title().Bold().LetterSpacing(-0.3f).Ellipsis();
+
+                using (Row().Gap(7).ItemsCenter())
+                {
+                    Box()
+                        .Decorative()
+                        .Size(7)
+                        .Pill()
+                        .Fill(dotColor)
+                        .Loop(isLive ? LoopKind.Bounce : LoopKind.None, 1.5f);
+
+                    if (isLive)
+                    {
+                        Text($"{_status.StatusText} · {activeOutputs} {(activeOutputs == 1 ? "output" : "outputs")} · Δ {delayDelta} ms")
+                            .Caption()
+                            .TextColor(palette.LiveText)
+                            .Wrap()
+                            .Loop(LoopKind.Shimmer, 2.6f, from: 0.72f);
+                    }
+                    else if (_errorMessage != null)
+                    {
+                        Text("Attention required").Caption().TextColor(Colors.Error);
+                    }
+                    else if (canStart)
+                    {
+                        Text($"Ready · {activeOutputs} {(activeOutputs == 1 ? "output" : "outputs")} selected")
+                            .Caption()
+                            .Muted();
+                    }
+                    else
+                    {
+                        Text("Select an output device to start routing")
+                            .Caption()
+                            .Muted();
+                    }
+                }
+            }
+
+            // Right: Primary Fluent action + subtle Hide to Tray directly beside the page title
+            using (Row().Gap(8).ItemsCenter())
+            {
+                if (_trayService.IsActive && !compact)
+                {
+                    Button(DualAudioIcons.TrayMinimize, "Hide to Tray", HideToTrayCommand, ButtonKind.Standard);
+                }
+
+                if (isLive)
+                {
+                    Button(DualAudioIcons.Stop, "Stop Routing", ToggleRoutingCommand, ButtonKind.Destructive)
+                        .Morph("routing-cta")
+                        .Animate(DualAudioTheme.SpringSnappy);
+                }
+                else
+                {
+                    Button(DualAudioIcons.Play, "Start Routing", ToggleRoutingCommand, ButtonKind.Primary)
+                        .Disabled(!canStart)
+                        .Morph("routing-cta")
+                        .Animate(DualAudioTheme.SpringSnappy);
+                }
+            }
+        }
+    }
+
+    private void RenderSourceCard(DualAudioColors palette, bool compact)
+    {
+        bool isLive = _status.IsRunning;
+        ColorF cardBorder = isLive ? palette.Live.WithAlpha(0.26f) : palette.CardBorder;
+
+        using (Column(id: "source-card")
+            .Radius(8)
+            .Fill(palette.CardSurface)
+            .HoverFill(palette.CardSurfaceHover)
             .Border(1, cardBorder)
-            .PadX(18)
-            .PadY(14)
-            .Gap(11)
             .PaintSpring(DualAudioTheme.SpringSmooth))
         {
-            // Minimal architectural header: tracked uppercase label + live 7-bar acoustic visualizer
-            using (Row().Gap(10).ItemsCenter())
+            // Top section: Fluent Settings row (icon + title + visualizer + selector)
+            using (Column().PadX(16).PadY(13).Gap(10))
             {
-                Icon(DualAudioIcons.AudioWave)
-                    .Decorative()
-                    .Size(15)
-                    .TextColor(isLive ? palette.LiveText : palette.ChannelAText);
-
-                Text("AUDIO SOURCE")
-                    .Caption()
-                    .Bold()
-                    .LetterSpacing(1.0f)
-                    .Muted()
-                    .Grow();
-
-                RenderAcousticVisualizer(palette, isLive);
-
-                if (isLive && _status.SourceSampleRate > 0)
+                using (Row().Gap(10).ItemsCenter())
                 {
-                    RenderSampleRateText(_status.SourceSampleRate, palette.LiveText);
+                    Icon(DualAudioIcons.AudioWave)
+                        .Decorative()
+                        .Size(16)
+                        .TextColor(isLive ? palette.LiveText : Colors.Text);
+
+                    using (Column().MinWidth(0).Grow().Gap(1))
+                    {
+                        Text("Audio source").Body().Bold().Ellipsis();
+                        if (!compact)
+                        {
+                            Text("Loopback capture device").Caption().Muted().Ellipsis();
+                        }
+                    }
+
+                    RenderAcousticVisualizer(palette, isLive);
+
+                    if (isLive && _status.SourceSampleRate > 0)
+                    {
+                        RenderSampleRateText(_status.SourceSampleRate, palette.LiveText);
+                    }
+                    else if (!compact)
+                    {
+                        Text(SourceModeLabel).Caption().Muted();
+                    }
                 }
-                else if (!compact)
+
+                using (Row().Gap(8).ItemsCenter().Direction(compact ? Axis.Column : Axis.Row))
                 {
-                    Text(SourceModeLabel).Caption().Muted();
+                    Select(_sourceSelect, _sourceOptions, SourceDeviceChangedCommand, id: SourceSelectId, label: "Loopback Source")
+                        .FillWidth(compact)
+                        .Grow(compact ? 0 : 1)
+                        .Disabled(_status.IsRunning || _devices.Count == 0);
+
+                    Button(DualAudioIcons.Refresh, "Refresh", RefreshDevicesCommand, ButtonKind.Standard, label: "Refresh Devices")
+                        .FillWidth(compact);
                 }
             }
 
-            // Direct selector row — no redundant duplicate label
-            using (Row().Gap(10).ItemsCenter().Direction(compact ? Axis.Column : Axis.Row))
+            // Hairline Windows 11 Settings inner divider
+            Box().Decorative().FillWidth().Height(1).Fill(palette.CardDivider);
+
+            // Integrated signal bridge strip
+            using (Row().PadX(16).PadY(9))
             {
-                Select(_sourceSelect, _sourceOptions, SourceDeviceChangedCommand, id: SourceSelectId, label: "Loopback Source")
-                    .FillWidth(compact)
-                    .Grow(compact ? 0 : 1)
-                    .Disabled(_status.IsRunning || _devices.Count == 0);
-
-                Button(DualAudioIcons.Refresh, "Refresh", RefreshDevicesCommand, ButtonKind.Standard, label: "Refresh Devices")
-                    .FillWidth(compact);
+                RenderSymmetricalSignalBridge(palette);
             }
-
-            // Symmetrical dual signal bridge aligned directly above Output A (left) and Output B (right)
-            RenderSymmetricalSignalBridge(palette);
         }
     }
 
@@ -369,17 +418,17 @@ public sealed partial class DualAudioApp : App
         float energy = isLive ? MathF.Max(0.28f, _smoothedSourceLevel) : 0f;
         ColorF barColor = isLive ? palette.Live : palette.SignalRailIdle;
 
-        using (Row().Decorative().Height(18).Gap(3).ItemsCenter())
+        using (Row().Decorative().Height(16).Gap(3).ItemsCenter())
         {
             for (int i = 0; i < VisualizerWeights.Length; i++)
             {
                 float height = isLive
-                    ? Math.Clamp(4f + (14f * energy * VisualizerWeights[i]), 4f, 18f)
-                    : 4f + (6f * VisualizerWeights[i]);
+                    ? Math.Clamp(3f + (13f * energy * VisualizerWeights[i]), 3f, 16f)
+                    : 3f + (5f * VisualizerWeights[i]);
 
                 Box(id: 500 + i)
                     .Decorative()
-                    .Width(3)
+                    .Width(2.5f)
                     .Height(height)
                     .Pill()
                     .Fill(barColor)
@@ -400,23 +449,21 @@ public sealed partial class DualAudioApp : App
         bool mutedB = hasB && (_mutedB || _status.OutputBState == OutputPipelineState.Muted);
 
         ColorF railA = activeA
-            ? palette.ChannelA.WithAlpha(0.32f)
+            ? palette.ChannelA.WithAlpha(0.28f)
             : mutedA
-                ? palette.MuteAccent.WithAlpha(0.26f)
+                ? palette.MuteAccent.WithAlpha(0.24f)
                 : palette.SignalRailIdle;
 
         ColorF railB = activeB
-            ? palette.ChannelB.WithAlpha(0.32f)
+            ? palette.ChannelB.WithAlpha(0.28f)
             : mutedB
-                ? palette.MuteAccent.WithAlpha(0.26f)
+                ? palette.MuteAccent.WithAlpha(0.24f)
                 : palette.SignalRailIdle;
 
-        using (Row().Decorative().PadTop(2).Gap(8).ItemsCenter())
+        using (Row().Decorative().Grow().Gap(8).ItemsCenter())
         {
-            // Left anchor badge: Channel A
             RenderBridgeNode("A", activeA, mutedA, hasA, palette.ChannelA, palette.ChannelASoft, palette.ChannelAText, palette);
 
-            // Left stream conduit (flows outward from center toward Output A)
             using (Row()
                 .Decorative()
                 .Grow()
@@ -433,20 +480,18 @@ public sealed partial class DualAudioApp : App
                         .WidthOfParent(0.36f)
                         .Height(3)
                         .Pill()
-                        .Gradient(GradientFill.Linear(palette.ChannelA, palette.ChannelA.WithAlpha(0.15f), 90f))
+                        .Gradient(GradientFill.Linear(palette.ChannelA, palette.ChannelA.WithAlpha(0.12f), 90f))
                         .Loop(LoopKind.Slide, 1.35f, from: 1.05f, span: -1.45f);
                 }
             }
 
-            // Center acoustic split hub
             Box()
                 .Decorative()
-                .Size(7)
+                .Size(6)
                 .Pill()
                 .Fill(isLive ? palette.Live : palette.SignalRailIdle)
                 .PaintSpring(DualAudioTheme.SpringSnappy);
 
-            // Right stream conduit (flows outward from center toward Output B)
             using (Row()
                 .Decorative()
                 .Grow()
@@ -463,12 +508,11 @@ public sealed partial class DualAudioApp : App
                         .WidthOfParent(0.36f)
                         .Height(3)
                         .Pill()
-                        .Gradient(GradientFill.Linear(palette.ChannelB.WithAlpha(0.15f), palette.ChannelB, 90f))
+                        .Gradient(GradientFill.Linear(palette.ChannelB.WithAlpha(0.12f), palette.ChannelB, 90f))
                         .Loop(LoopKind.Slide, 1.50f, from: -0.40f, span: 1.45f);
                 }
             }
 
-            // Right anchor badge: Channel B
             RenderBridgeNode("B", activeB, mutedB, hasB, palette.ChannelB, palette.ChannelBSoft, palette.ChannelBText, palette);
         }
     }
@@ -489,13 +533,12 @@ public sealed partial class DualAudioApp : App
 
         using (Row()
             .Decorative()
-            .PadX(8)
+            .PadX(7)
             .PadY(2)
             .Gap(5)
             .ItemsCenter()
             .Pill()
             .Fill(fill)
-            .Border(1, isActive ? accent.WithAlpha(0.36f) : palette.CardBorderSubtle)
             .Opacity(isEnabled ? 1f : 0.6f)
             .PaintSpring(DualAudioTheme.SpringSnappy))
         {
@@ -504,7 +547,7 @@ public sealed partial class DualAudioApp : App
         }
     }
 
-    private void RenderOutputPod(
+    private void RenderOutputCard(
         int key,
         string title,
         string deviceFieldLabel,
@@ -541,19 +584,14 @@ public sealed partial class DualAudioApp : App
         bool isBoost = !isDisabledOutput && volumePercent > 100 && !isMuted;
         bool isLiveActive = _status.IsRunning && pipelineState == OutputPipelineState.Active;
 
-        ColorF podBorder = isDisabledOutput
-            ? palette.CardBorderSubtle
-            : isMuted
-                ? palette.MuteAccent.WithAlpha(0.32f)
-                : isLiveActive
-                    ? channelAccent.WithAlpha(0.36f)
-                    : palette.CardBorder;
-
-        ColorF hoverBorder = isDisabledOutput
+        // Subtle Windows 11 Settings border: whisper-quiet neutral at rest, refined tint only when live/muted.
+        ColorF cardBorder = isDisabledOutput
             ? palette.CardBorder
             : isMuted
-                ? palette.MuteAccent.WithAlpha(0.48f)
-                : channelAccent.WithAlpha(0.45f);
+                ? palette.MuteAccent.WithAlpha(0.28f)
+                : isLiveActive
+                    ? channelAccent.WithAlpha(0.28f)
+                    : palette.CardBorder;
 
         ColorF meterColor = isMuted
             ? palette.MuteAccent.WithAlpha(0.35f)
@@ -569,76 +607,60 @@ public sealed partial class DualAudioApp : App
             .MinWidth(0)
             .FillWidth(stacked)
             .Share(!stacked)
-            .Radius(16)
-            .Glass(palette.CardGlass)
-            .Border(1, podBorder)
-            .HoverBorder(hoverBorder)
-            .PadX(18)
-            .PadY(15)
-            .Gap(11)
+            .Radius(8)
+            .Fill(palette.CardSurface)
+            .HoverFill(palette.CardSurfaceHover)
+            .Border(1, cardBorder)
             .PaintSpring(DualAudioTheme.SpringSmooth))
         {
-            // Clean pod header: subtle tinted emblem + crisp title + single status pill
-            using (Row().MinWidth(0).Gap(10).ItemsCenter())
+            // Section 1: Channel identity, status badge, device selector, and subtle peak meter
+            using (Column().MinWidth(0).PadX(16).PadY(13).Gap(10))
             {
-                using (Row()
-                    .Decorative()
-                    .Size(30)
-                    .Radius(9)
-                    .JustifyCenter()
-                    .ItemsCenter()
-                    .Fill(isDisabledOutput ? Colors.Well : isMuted ? palette.MuteSoft : channelSoft)
-                    .PaintSpring(DualAudioTheme.SpringSnappy))
+                using (Row().MinWidth(0).Gap(10).ItemsCenter())
                 {
                     Icon(DualAudioIcons.Headphones)
                         .Decorative()
-                        .Size(16)
-                        .TextColor(isDisabledOutput ? Colors.MutedText : isMuted ? palette.MuteText : channelText);
+                        .Size(17)
+                        .TextColor(isDisabledOutput ? Colors.MutedText : isMuted ? palette.MuteText : isLiveActive ? channelText : Colors.Text);
+
+                    Text(title)
+                        .Body()
+                        .Bold()
+                        .Ellipsis()
+                        .Grow();
+
+                    RenderOutputBadge(pipelineState, isMuted, activeSampleRate, isDisabledOutput);
                 }
 
-                Text(title)
-                    .Lead()
-                    .Bold()
-                    .LetterSpacing(-0.2f)
-                    .Ellipsis()
-                    .Grow();
+                Select(selectState, _outputOptions, deviceChanged, label: deviceFieldLabel)
+                    .FillWidth()
+                    .Disabled(_status.IsRunning);
 
-                RenderOutputBadge(pipelineState, isMuted, activeSampleRate, isDisabledOutput);
-            }
-
-            // Direct output device selector (no redundant header label)
-            Select(selectState, _outputOptions, deviceChanged, label: deviceFieldLabel)
-                .FillWidth()
-                .Disabled(_status.IsRunning);
-
-            // Mixer controls gracefully dim & disable when channel is set to None (Disabled)
-            using (Column().MinWidth(0).Gap(10).Disabled(isDisabledOutput))
-            {
-                // Sleek 4px live peak meter bar
                 Progress(isDisabledOutput || isMuted ? 0f : liveLevel, color: meterColor)
                     .Decorative()
                     .FillWidth()
-                    .Height(4)
+                    .Height(3)
                     .Radius(2)
                     .Animate(DualAudioTheme.SpringMeter);
+            }
 
-                // Sculptural Volume block: tracked label + animated 24px RingArc + large tabular readout
-                using (Column().MinWidth(0).Gap(5))
+            // Hairline Windows 11 Settings inner divider
+            Box().Decorative().FillWidth().Height(1).Fill(palette.CardDivider);
+
+            // Section 2: Volume & Sync delay sliders (gracefully disabled when output is Off)
+            using (Column().MinWidth(0).PadX(16).PadY(12).Gap(10).Disabled(isDisabledOutput))
+            {
+                // Volume row
+                using (Column().MinWidth(0).Gap(4))
                 {
                     using (Row().MinWidth(0).Gap(7).ItemsCenter().WrapItems())
                     {
                         Icon(isMuted ? DualAudioIcons.VolumeMuted : DualAudioIcons.VolumeOn)
                             .Decorative()
                             .Size(14)
-                            .TextColor(isMuted ? palette.MuteText : isBoost ? palette.BoostText : channelText);
+                            .TextColor(isMuted ? palette.MuteText : isBoost ? palette.BoostText : Colors.MutedText);
 
-                        Text("VOLUME")
-                            .Decorative()
-                            .Caption()
-                            .Bold()
-                            .LetterSpacing(0.9f)
-                            .Muted()
-                            .Grow();
+                        Text("Volume").Decorative().Small().Grow();
 
                         if (isBoost)
                         {
@@ -650,35 +672,34 @@ public sealed partial class DualAudioApp : App
                                 .Fill(palette.BoostSoft)
                                 .Animate(DualAudioTheme.SpringSnappy))
                             {
-                                Text("BOOST").Caption().Bold().LetterSpacing(0.5f).TextColor(palette.BoostText);
+                                Text("Boost").Caption().Bold().TextColor(palette.BoostText);
                             }
                         }
 
                         Box()
                             .Decorative()
-                            .Size(22)
+                            .Size(18)
                             .RingArc(
                                 start: isMuted ? palette.MuteAccent : channelAccent,
                                 end: isMuted ? palette.MuteAccent : isBoost ? palette.Boost : channelGradEnd,
                                 angleDegrees: volumeArcDegrees,
-                                thickness: 2.8f,
+                                thickness: 2.4f,
                                 track: palette.MeterTrack,
-                                radius: 11f)
+                                radius: 9f)
                             .Animate(DualAudioTheme.SpringSnappy);
 
                         Text($"{volumePercent}%")
                             .Font(FontId.Monospace)
-                            .FontSize(19)
+                            .Small()
                             .Bold()
-                            .LetterSpacing(-0.4f)
                             .TextColor(isMuted ? Colors.MutedText : isBoost ? palette.BoostText : Colors.Text);
                     }
 
                     Slider(volumeSlider, volumeChanged, label: volumeLabel).FillWidth();
                 }
 
-                // Precision Sync Delay block
-                using (Column().MinWidth(0).Gap(5))
+                // Sync delay row
+                using (Column().MinWidth(0).Gap(4))
                 {
                     using (Row().MinWidth(0).Gap(5).ItemsCenter().WrapItems())
                     {
@@ -687,29 +708,23 @@ public sealed partial class DualAudioApp : App
                             .Size(14)
                             .TextColor(delayMs > 0 ? channelText : Colors.MutedText);
 
-                        Text("SYNC DELAY")
-                            .Decorative()
-                            .Caption()
-                            .Bold()
-                            .LetterSpacing(0.9f)
-                            .Muted()
-                            .Grow();
+                        Text("Sync delay").Decorative().Small().Grow();
 
                         Button("-10", nudgeDelayDown, ButtonKind.Ghost, label: decDelayLabel)
                             .PadX(6)
                             .PadY(2)
-                            .Radius(6)
-                            .Fill(Colors.Well)
-                            .Border(1, palette.CardBorderSubtle)
+                            .Radius(5)
+                            .Fill(palette.ControlFill)
+                            .Border(1, palette.ControlBorder)
                             .HoverFill(Colors.Hover)
                             .Disabled(isDisabledOutput || delayMs <= DelayRingBuffer.MinDelayMs);
 
                         Button("+10", nudgeDelayUp, ButtonKind.Ghost, label: incDelayLabel)
                             .PadX(6)
                             .PadY(2)
-                            .Radius(6)
-                            .Fill(Colors.Well)
-                            .Border(1, palette.CardBorderSubtle)
+                            .Radius(5)
+                            .Fill(palette.ControlFill)
+                            .Border(1, palette.ControlBorder)
                             .HoverFill(Colors.Hover)
                             .Disabled(isDisabledOutput || delayMs >= DelayRingBuffer.MaxDelayMs);
 
@@ -718,9 +733,9 @@ public sealed partial class DualAudioApp : App
                             Button(DualAudioIcons.Reset, resetDelay, ButtonKind.Ghost, label: resetDelayLabel)
                                 .PadX(5)
                                 .PadY(2)
-                                .Radius(6)
-                                .Fill(Colors.Well)
-                                .Border(1, palette.CardBorderSubtle)
+                                .Radius(5)
+                                .Fill(palette.ControlFill)
+                                .Border(1, palette.ControlBorder)
                                 .HoverFill(Colors.Hover)
                                 .Tooltip("Reset sync delay to 0 ms");
                         }
@@ -734,22 +749,25 @@ public sealed partial class DualAudioApp : App
 
                     Slider(delaySlider, delayChanged, label: delayLabel).FillWidth();
                 }
+            }
 
-                // Minimal footer: Mute switch + contextual indicator only when muted or boosted
-                using (Row().MinWidth(0).PadTop(2).Gap(8).ItemsCenter().WrapItems())
+            // Hairline Windows 11 Settings inner divider
+            Box().Decorative().FillWidth().Height(1).Fill(palette.CardDivider);
+
+            // Section 3: Clean Windows 11 Settings-style toggle row
+            using (Row().MinWidth(0).PadX(16).PadY(10).Gap(8).ItemsCenter().WrapItems().Disabled(isDisabledOutput))
+            {
+                Switch("Mute", isMuted, toggleMute, style: palette.MuteSwitchStyle, label: muteLabel);
+                Spacer();
+
+                if (isMuted)
                 {
-                    Switch("Mute", isMuted, toggleMute, style: palette.MuteSwitchStyle, label: muteLabel);
-                    Spacer();
-
-                    if (isMuted)
-                    {
-                        Text("Silenced").Caption().Bold().TextColor(palette.MuteText);
-                    }
-                    else if (isBoost)
-                    {
-                        int extra = volumePercent - 100;
-                        Text($"+{extra}% boost").Caption().Bold().TextColor(palette.BoostText);
-                    }
+                    Text("Silenced").Caption().Bold().TextColor(palette.MuteText);
+                }
+                else if (isBoost)
+                {
+                    int extra = volumePercent - 100;
+                    Text($"+{extra}% boost").Caption().Bold().TextColor(palette.BoostText);
                 }
             }
         }
@@ -827,114 +845,6 @@ public sealed partial class DualAudioApp : App
             default:
                 Badge("Error", NoticeKind.Error);
                 break;
-        }
-    }
-
-    private void RenderFooterActionBar(DualAudioColors palette, bool compact)
-    {
-        bool isLive = _status.IsRunning;
-        bool canStart = _devices.Count > 0
-            && (GetSelectedOutputId(_outputASelect) != null || GetSelectedOutputId(_outputBSelect) != null);
-        ColorF dotColor = GetStatusDotColor(palette, canStart);
-
-        int delayDelta = Math.Abs((int)MathF.Round(_delayA.Value) - (int)MathF.Round(_delayB.Value));
-        int activeOutputs = (GetSelectedOutputId(_outputASelect) != null ? 1 : 0)
-            + (GetSelectedOutputId(_outputBSelect) != null ? 1 : 0);
-
-        using (Row(id: "footer-action-bar")
-            .PadX(2)
-            .PadTop(2)
-            .Gap(12)
-            .ItemsCenter()
-            .WrapItems())
-        {
-            if (isLive)
-            {
-                Button(DualAudioIcons.Stop, "Stop Routing", ToggleRoutingCommand, ButtonKind.Destructive)
-                    .Pill()
-                    .PadX(18)
-                    .PadY(8)
-                    .Morph("routing-cta")
-                    .Animate(DualAudioTheme.SpringSnappy);
-            }
-            else
-            {
-                Button(DualAudioIcons.Play, "Start Routing", ToggleRoutingCommand, ButtonKind.Primary)
-                    .Disabled(!canStart)
-                    .Pill()
-                    .PadX(18)
-                    .PadY(8)
-                    .Morph("routing-cta")
-                    .Animate(DualAudioTheme.SpringSnappy);
-            }
-
-            using (Row().Grow().Gap(9).ItemsCenter())
-            {
-                using (Row()
-                    .Decorative()
-                    .Size(16)
-                    .Pill()
-                    .JustifyCenter()
-                    .ItemsCenter()
-                    .Fill(dotColor.WithAlpha(isLive ? 0.24f : 0.14f))
-                    .PaintSpring(DualAudioTheme.SpringAmbient))
-                {
-                    Box()
-                        .Decorative()
-                        .Size(7)
-                        .Pill()
-                        .Fill(dotColor)
-                        .Loop(isLive ? LoopKind.Bounce : LoopKind.None, 1.5f);
-                }
-
-                using (Column().Grow().Gap(1))
-                {
-                    if (isLive)
-                    {
-                        Text(_status.StatusText)
-                            .Small()
-                            .Bold()
-                            .Wrap()
-                            .Loop(LoopKind.Shimmer, 2.5f, from: 0.72f);
-
-                        if (!compact)
-                        {
-                            Text($"{activeOutputs} {(activeOutputs == 1 ? "output" : "outputs")} active · Sync Δ {delayDelta} ms")
-                                .Caption()
-                                .Muted();
-                        }
-                    }
-                    else if (_errorMessage != null)
-                    {
-                        Text("Attention required").Small().Bold().TextColor(Colors.Error);
-                    }
-                    else if (canStart)
-                    {
-                        Text("Ready to stream").Small().Bold();
-                        if (!compact)
-                        {
-                            Text($"{activeOutputs} {(activeOutputs == 1 ? "output" : "outputs")} selected").Caption().Muted();
-                        }
-                    }
-                    else
-                    {
-                        Text("Select an output device").Small().Bold();
-                        if (!compact)
-                        {
-                            Text("Connect Bluetooth headphones and choose Output A or B").Caption().Muted();
-                        }
-                    }
-                }
-            }
-
-            if (_trayService.IsActive)
-            {
-                Button(DualAudioIcons.TrayMinimize, "Hide to Tray", HideToTrayCommand, ButtonKind.Ghost)
-                    .Pill()
-                    .PadX(12)
-                    .PadY(7)
-                    .Border(1, palette.CardBorder);
-            }
         }
     }
 
