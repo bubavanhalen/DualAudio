@@ -132,6 +132,25 @@ public sealed class TrayAndCrossPlatformTests
         Assert.Equal(48000, parsed[2].SampleRate);
     }
 
+    [Fact]
+    public void SingleInstanceGuardBlocksSecondAcquireUntilDisposed()
+    {
+        string testName = $"DualAudio.Test.{Guid.NewGuid():N}";
+
+        using (SingleInstanceGuard? first = SingleInstanceGuard.TryAcquire(testName))
+        {
+            Assert.NotNull(first);
+
+            // Second acquire from another caller must be rejected while first is active.
+            using SingleInstanceGuard? second = SingleInstanceGuard.TryAcquire(testName);
+            Assert.Null(second);
+        }
+
+        // After the primary instance exits and disposes its guard, a fresh instance succeeds.
+        using SingleInstanceGuard? third = SingleInstanceGuard.TryAcquire(testName);
+        Assert.NotNull(third);
+    }
+
     private sealed class FakeTrayService : ITrayService
     {
         public bool IsActive => true;

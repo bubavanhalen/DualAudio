@@ -12,6 +12,9 @@ namespace DualAudio.Tray;
 [SupportedOSPlatform("windows")]
 public sealed unsafe partial class WindowsTrayIcon : ITrayService
 {
+    internal const string TrayWindowClassName = "DualAudioTrayMessageWindow";
+    internal const string ActivateInstanceMessageName = "DualAudio.ActivateExistingInstance";
+
     private const uint WmAppTrayCallback = 0x8000 + 1;
     private const uint WmAppUpdateState = 0x8000 + 2;
     private const uint WmClose = 0x0010;
@@ -63,6 +66,7 @@ public sealed unsafe partial class WindowsTrayIcon : ITrayService
     private nint _idleIcon;
     private nint _liveIcon;
     private uint _taskbarCreatedMsg;
+    private uint _activateInstanceMsg;
     private bool _iconAdded;
     private bool _active;
     private bool _disposed;
@@ -123,8 +127,8 @@ public sealed unsafe partial class WindowsTrayIcon : ITrayService
 
         if (visible)
         {
-            ShowWindow(hwnd, SwShow);
-            ShowWindow(hwnd, SwRestore);
+            ShowWindow(hwnd, IsIconic(hwnd) ? SwRestore : SwShow);
+            BringWindowToTop(hwnd);
             SetForegroundWindow(hwnd);
         }
         else
@@ -138,13 +142,14 @@ public sealed unsafe partial class WindowsTrayIcon : ITrayService
     private void RunMessageLoop(ManualResetEventSlim ready)
     {
         nint hInstance = GetModuleHandleW(null);
-        const string className = "DualAudioTrayMessageWindow";
+        const string className = TrayWindowClassName;
 
         try
         {
             _idleIcon = CreateBgraIcon(isLive: false);
             _liveIcon = CreateBgraIcon(isLive: true);
             _taskbarCreatedMsg = RegisterWindowMessageW("TaskbarCreated");
+            _activateInstanceMsg = RegisterWindowMessageW(ActivateInstanceMessageName);
 
             fixed (char* classNamePtr = className)
             {
@@ -237,6 +242,12 @@ public sealed unsafe partial class WindowsTrayIcon : ITrayService
             {
                 self._iconAdded = false;
                 self.AddOrUpdateNotifyIcon(isAdd: true);
+                return 0;
+            }
+
+            if (self._activateInstanceMsg != 0 && msg == self._activateInstanceMsg)
+            {
+                self.RaiseCommand(TrayCommand.ShowWindow);
                 return 0;
             }
 
@@ -635,6 +646,14 @@ public sealed unsafe partial class WindowsTrayIcon : ITrayService
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static partial bool PostMessageW(nint hwnd, uint msg, nuint wParam, nint lParam);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool IsIconic(nint hWnd);
+
+    [LibraryImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static partial bool BringWindowToTop(nint hWnd);
 
     [LibraryImport("user32.dll")]
     [return: MarshalAs(UnmanagedType.Bool)]

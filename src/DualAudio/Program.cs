@@ -1,3 +1,4 @@
+using DualAudio;
 using DualAudio.Audio;
 using DualAudio.Audio.Linux;
 using DualAudio.Audio.MacOS;
@@ -6,6 +7,17 @@ using DualAudio.UI;
 
 bool isHeadlessRun = Array.IndexOf(args, "--headless") >= 0
     || Array.IndexOf(args, "--ask") >= 0;
+
+SingleInstanceGuard? singleInstance = null;
+if (!isHeadlessRun)
+{
+    singleInstance = SingleInstanceGuard.TryAcquire();
+    if (singleInstance == null)
+    {
+        SingleInstanceGuard.ActivateExistingInstance();
+        return 0;
+    }
+}
 
 IAudioDeviceService deviceService;
 IAudioRouter router;
@@ -42,6 +54,7 @@ else
     trayService = new NoOpTrayService();
 }
 
+using (singleInstance)
 using (trayService)
 using (router)
 using (deviceService)
