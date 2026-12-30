@@ -5,4 +5,7 @@
   <Folder Name="/tests/">
     <Project Path="tests/DualAudio.Tests/DualAudio.Tests.csproj" />
   </Folder>
+  <Folder Name="/perf/">
+    <Project Path="perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj" />
+  </Folder>
 </Solution>

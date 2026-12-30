@@ -1,9 +1,9 @@
 namespace DualAudio.Audio;
 
 /// <summary>
-/// Immutable description of an active Windows audio render endpoint.
+/// Immutable value-type description of an active Windows audio render endpoint.
 /// </summary>
-public sealed record AudioDeviceInfo(
+public readonly record struct AudioDeviceInfo(
     string Id,
     string FriendlyName,
     int SampleRate,
@@ -22,7 +22,7 @@ public readonly record struct OutputChannelSettings(
 /// <summary>
 /// Runtime health state of an individual output pipeline.
 /// </summary>
-public enum OutputPipelineState
+public enum OutputPipelineState : byte
 {
     Idle,
     Disabled,
@@ -33,9 +33,9 @@ public enum OutputPipelineState
 }
 
 /// <summary>
-/// Thread-safe snapshot of the audio router's current state for UI rendering.
+/// Zero-allocation value-type snapshot of the audio router's current state for UI rendering.
 /// </summary>
-public sealed record RouterStatusSnapshot(
+public readonly record struct RouterStatusSnapshot(
     bool IsRunning,
     int SourceSampleRate,
     int SourceChannels,

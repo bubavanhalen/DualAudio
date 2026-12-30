@@ -1,15 +1,17 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using NAudio.CoreAudioApi;
-using NAudio.Dsp;
 using NAudio.Wave;
 
 namespace DualAudio.Audio;
 
 /// <summary>
 /// Independent audio output pipeline combining channel normalization, configurable delay ring buffer
-/// (0–300 ms), sample-rate resampling (e.g. 48 kHz to 44.1 kHz), click-free software gain (0.0–1.5),
-/// and mute. Implements zero-copy <see cref="IWaveProvider"/> directly for <see cref="WasapiPlayer"/>.
+/// (0–300 ms), SIMD polyphase Kaiser-sinc resampling (e.g. 48 kHz to 44.1 kHz), SIMD-accelerated
+/// click-free software gain (0.0–1.5), and mute. Implements zero-copy <see cref="IWaveProvider"/>
+/// directly for <see cref="WasapiPlayer"/>.
 /// </summary>
 public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
 {
@@ -18,7 +20,7 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
     public const float DefaultGain = 1.0f;
 
     private readonly DelayRingBuffer _ringBuffer;
-    private readonly WdlResampler? _resampler;
+    private readonly SimdSincResampler? _resampler;
     private readonly int _sourceChannels;
     private readonly int _outputChannels;
     private readonly float _gainStepPerFrame;
@@ -74,16 +76,12 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
 
         if (sourceSampleRate != outputSampleRate)
         {
-            _resampler = new WdlResampler();
-            _resampler.SetMode(interp: true, filtercnt: 2, sinc: true, sinc_size: 16, sinc_interpsize: 32);
-            _resampler.SetFilterParms();
-            _resampler.SetFeedMode(wantInputDriven: false);
-            _resampler.SetRates(sourceSampleRate, outputSampleRate);
-
-            // Pre-warm internal WdlResampler scratch buffer so steady-state audio callbacks never allocate.
-            int warmupFrames = Math.Max(2048, outputSampleRate / 5);
-            _ = _resampler.ResamplePrepare(warmupFrames, outputChannels, out _);
-            _resampler.Reset();
+            int preallocatedOutFrames = Math.Max(2048, outputSampleRate / 5);
+            _resampler = new SimdSincResampler(
+                sourceSampleRate,
+                outputSampleRate,
+                outputChannels,
+                initialMaxOutputFrames: preallocatedOutFrames);
         }
     }
 
@@ -143,6 +141,7 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
     /// Feeds normalized 32-bit float samples captured from the loopback source into this pipeline.
     /// Called on the WASAPI capture thread; zero heap allocations in steady state.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void WriteSourceSamples(ReadOnlySpan<float> sourceSamples, int frameCount)
     {
         if (frameCount <= 0 || Volatile.Read(ref _disposed))
@@ -180,6 +179,7 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
     /// Fills WASAPI's native render buffer directly without heap allocations.
     /// Always returns the full requested frame byte count so shared-mode playback remains live.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public int Read(Span<byte> buffer)
     {
         int bytesPerFrame = _outputChannels * sizeof(float);
@@ -198,48 +198,36 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
         }
         else
         {
-            int neededInputFrames = _resampler.ResamplePrepare(requestedFrames, _outputChannels, out Span<float> inBuffer);
+            int neededInputFrames = _resampler.PrepareInput(requestedFrames, out Span<float> inputBuffer);
             if (neededInputFrames > 0)
             {
-                Span<float> inputSlice = inBuffer[..(neededInputFrames * _outputChannels)];
-                _ringBuffer.ReadFrames(inputSlice);
+                _ringBuffer.ReadFrames(inputBuffer);
             }
 
-            int producedFrames = _resampler.ResampleOut(
-                outputSamples,
-                neededInputFrames,
-                requestedFrames,
-                _outputChannels);
-
-            if (producedFrames < requestedFrames)
-            {
-                outputSamples[(producedFrames * _outputChannels)..].Clear();
-            }
+            _resampler.Process(neededInputFrames, outputSamples, requestedFrames);
         }
 
         ApplyGainAndMute(outputSamples, requestedFrames);
         return totalSamples * sizeof(float);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     private void ApplyGainAndMute(Span<float> samples, int frameCount)
     {
         float desiredGain = Volatile.Read(ref _isMuted) ? 0.0f : Volatile.Read(ref _targetGain);
         float current = _currentGain;
 
-        // Fast path when steady and silent.
         if (current == 0.0f && desiredGain == 0.0f)
         {
             samples.Clear();
             return;
         }
 
-        // Fast path when steady at unity gain (1.0).
         if (current == 1.0f && desiredGain == 1.0f)
         {
             return;
         }
 
-        // Fast path when steady at non-unity gain.
         if (MathF.Abs(current - desiredGain) < 1e-6f)
         {
             current = desiredGain;
@@ -247,17 +235,11 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
 
             if (current > 1.0f)
             {
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] = Math.Clamp(samples[i] * current, -1.0f, 1.0f);
-                }
+                ApplyBoostGainSimd(samples, current);
             }
             else
             {
-                for (int i = 0; i < samples.Length; i++)
-                {
-                    samples[i] *= current;
-                }
+                ApplyAttenuateGainSimd(samples, current);
             }
 
             return;
@@ -297,6 +279,61 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
         }
 
         _currentGain = current;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ApplyAttenuateGainSimd(Span<float> samples, float gain)
+    {
+        int i = 0;
+        int length = samples.Length;
+
+        if (Vector.IsHardwareAccelerated && length >= Vector<float>.Count)
+        {
+            int width = Vector<float>.Count;
+            var gainVec = new Vector<float>(gain);
+            int vectorLimit = length - width;
+
+            while (i <= vectorLimit)
+            {
+                Span<float> slice = samples.Slice(i, width);
+                (new Vector<float>(slice) * gainVec).CopyTo(slice);
+                i += width;
+            }
+        }
+
+        for (; i < length; i++)
+        {
+            samples[i] *= gain;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ApplyBoostGainSimd(Span<float> samples, float gain)
+    {
+        int i = 0;
+        int length = samples.Length;
+
+        if (Vector.IsHardwareAccelerated && length >= Vector<float>.Count)
+        {
+            int width = Vector<float>.Count;
+            var gainVec = new Vector<float>(gain);
+            var minVec = new Vector<float>(-1.0f);
+            var maxVec = new Vector<float>(1.0f);
+            int vectorLimit = length - width;
+
+            while (i <= vectorLimit)
+            {
+                Span<float> slice = samples.Slice(i, width);
+                Vector<float> boosted = new Vector<float>(slice) * gainVec;
+                Vector.Min(Vector.Max(boosted, minVec), maxVec).CopyTo(slice);
+                i += width;
+            }
+        }
+
+        for (; i < length; i++)
+        {
+            samples[i] = Math.Clamp(samples[i] * gain, -1.0f, 1.0f);
+        }
     }
 
     public void Dispose()

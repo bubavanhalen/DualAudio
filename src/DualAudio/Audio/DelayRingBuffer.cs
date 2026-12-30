@@ -1,8 +1,12 @@
+using System.Numerics;
+using System.Runtime.CompilerServices;
+
 namespace DualAudio.Audio;
 
 /// <summary>
-/// Thread-safe, zero-allocation circular float buffer with a configurable manual sync delay
+/// Thread-safe, zero-allocation power-of-2 circular float buffer with a configurable manual sync delay
 /// (0–300 ms), click-free delay adjustment, pause/resume re-priming, and clock drift protection.
+/// Uses single-cycle bitmask indexing instead of modulo division.
 /// </summary>
 public sealed class DelayRingBuffer
 {
@@ -13,9 +17,12 @@ public sealed class DelayRingBuffer
     private const int DriftGuardExtraMs = 140;
     private const int FadeFrames = 32;
 
+    private static readonly float[] FadeInTable = BuildFadeTable();
+
     private readonly Lock _sync = new();
     private readonly float[] _buffer;
     private readonly float[] _fadeScratch;
+    private readonly int _capacityMask;
     private readonly int _baseJitterFrames;
     private readonly int _driftGuardFrames;
 
@@ -49,7 +56,9 @@ public sealed class DelayRingBuffer
         _driftGuardFrames = MsToFrames(DriftGuardExtraMs, sampleRate);
 
         int capacityMs = baseJitterBufferMs + MaxDelayMs + 500;
-        CapacityFrames = Math.Max(1024, MsToFrames(capacityMs, sampleRate));
+        uint minCapacityFrames = (uint)Math.Max(1024, MsToFrames(capacityMs, sampleRate));
+        CapacityFrames = (int)BitOperations.RoundUpToPowerOf2(minCapacityFrames);
+        _capacityMask = CapacityFrames - 1;
 
         _buffer = new float[CapacityFrames * Channels];
         _fadeScratch = new float[FadeFrames * Channels];
@@ -108,6 +117,7 @@ public sealed class DelayRingBuffer
     /// Appends interleaved float frames from the producer (WASAPI loopback capture thread).
     /// Performs zero heap allocations.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void WriteFrames(ReadOnlySpan<float> interleavedSamples)
     {
         int frameCount = interleavedSamples.Length / Channels;
@@ -135,7 +145,6 @@ public sealed class DelayRingBuffer
                 _primed = true;
             }
 
-            // If a single capture chunk exceeds capacity, keep only the most recent frames.
             int startSampleOffset = 0;
             if (frameCount > CapacityFrames)
             {
@@ -164,6 +173,7 @@ public sealed class DelayRingBuffer
     /// underrun or delay expansion) and performs zero heap allocations.
     /// Returns the number of real (non-underrun) frames read.
     /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public int ReadFrames(Span<float> destination)
     {
         int requestedFrames = destination.Length / Channels;
@@ -193,7 +203,6 @@ public sealed class DelayRingBuffer
 
             int writtenFrames = 0;
 
-            // 1. If the user increased delay, emit the requested silence frames first so the stream shifts later.
             if (_pendingSilenceFrames > 0)
             {
                 int silenceNow = Math.Min(_pendingSilenceFrames, requestedFrames);
@@ -208,7 +217,6 @@ public sealed class DelayRingBuffer
                 }
             }
 
-            // 2. If the user decreased delay (or clock drift guard triggered), skip excess frames with micro-crossfade.
             int crossfadeFrames = 0;
             if (_pendingSkipFrames > 0 && _bufferedFrames > 0)
             {
@@ -229,7 +237,6 @@ public sealed class DelayRingBuffer
                 }
             }
 
-            // 3. Copy available frames into destination.
             int framesRemaining = requestedFrames - writtenFrames;
             int framesToRead = Math.Min(framesRemaining, _bufferedFrames);
             int dstSampleOffset = writtenFrames * Channels;
@@ -252,7 +259,6 @@ public sealed class DelayRingBuffer
                 writtenFrames += framesToRead;
             }
 
-            // 4. Pad any tail underrun with silence and re-arm priming so next active audio preserves sync delay.
             if (writtenFrames < requestedFrames)
             {
                 int missingFrames = requestedFrames - writtenFrames;
@@ -267,6 +273,7 @@ public sealed class DelayRingBuffer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ApplyLiveDelayDeltaLocked()
     {
         int newTarget = ComputeTargetFrames(Volatile.Read(ref _delayMs));
@@ -305,6 +312,7 @@ public sealed class DelayRingBuffer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ApplyClockDriftGuardLocked()
     {
         if (_pendingSilenceFrames > 0)
@@ -316,17 +324,20 @@ public sealed class DelayRingBuffer
         int effectiveBuffered = _bufferedFrames - _pendingSkipFrames;
         if (effectiveBuffered > maxAllowed)
         {
-            int trimTarget = _appliedTargetFrames + (_driftGuardFrames / 4);
+            int trimTarget = _appliedTargetFrames + (_driftGuardFrames >> 2);
             _pendingSkipFrames += Math.Max(0, effectiveBuffered - trimTarget);
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private int ComputeTargetFrames(int delayMs) =>
         _baseJitterFrames + MsToFrames(delayMs, SampleRate);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static int MsToFrames(int ms, int sampleRate) =>
         (int)((long)ms * sampleRate / 1000L);
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSilenceLocked(int frameCount)
     {
         if (frameCount <= 0)
@@ -343,10 +354,11 @@ public sealed class DelayRingBuffer
             _buffer.AsSpan(0, remaining * Channels).Clear();
         }
 
-        _writeFrame = (_writeFrame + frameCount) % CapacityFrames;
+        _writeFrame = (_writeFrame + frameCount) & _capacityMask;
         _bufferedFrames += frameCount;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteSamplesLocked(ReadOnlySpan<float> source, int frameCount)
     {
         int firstChunk = Math.Min(frameCount, CapacityFrames - _writeFrame);
@@ -360,10 +372,11 @@ public sealed class DelayRingBuffer
             source.Slice(firstSamples, remSamples).CopyTo(_buffer.AsSpan(0, remSamples));
         }
 
-        _writeFrame = (_writeFrame + frameCount) % CapacityFrames;
+        _writeFrame = (_writeFrame + frameCount) & _capacityMask;
         _bufferedFrames += frameCount;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void PeekSamplesLocked(Span<float> destination, int frameCount)
     {
         int firstChunk = Math.Min(frameCount, CapacityFrames - _readFrame);
@@ -378,18 +391,33 @@ public sealed class DelayRingBuffer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void ReadSamplesLocked(Span<float> destination, int frameCount)
     {
         PeekSamplesLocked(destination, frameCount);
         AdvanceReadLocked(frameCount);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void AdvanceReadLocked(int frameCount)
     {
-        _readFrame = (_readFrame + frameCount) % CapacityFrames;
+        _readFrame = (_readFrame + frameCount) & _capacityMask;
         _bufferedFrames -= frameCount;
     }
 
+    private static float[] BuildFadeTable()
+    {
+        var table = new float[FadeFrames];
+        float inv = 1.0f / FadeFrames;
+        for (int i = 0; i < FadeFrames; i++)
+        {
+            table[i] = (i + 1) * inv;
+        }
+
+        return table;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ApplyCrossfade(
         ReadOnlySpan<float> oldSamples,
         Span<float> newSamples,
@@ -410,6 +438,7 @@ public sealed class DelayRingBuffer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void ApplyFadeIn(
         Span<float> samples,
         int frames,
@@ -418,11 +447,11 @@ public sealed class DelayRingBuffer
     {
         int count = Math.Min(frames, fadeRemaining);
         int startStep = FadeFrames - fadeRemaining;
-        float inv = 1.0f / FadeFrames;
+        ReadOnlySpan<float> table = FadeInTable;
 
         for (int f = 0; f < count; f++)
         {
-            float gain = (startStep + f + 1) * inv;
+            float gain = table[startStep + f];
             int offset = f * channels;
             for (int ch = 0; ch < channels; ch++)
             {

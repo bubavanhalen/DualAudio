@@ -1,4 +1,4 @@
-name: Build, Test & Publish (Windows Native AOT)
+name: Build, Test, Perf & Publish (.NET 11 Windows Native AOT)
 
 on:
   push:
@@ -23,38 +23,44 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v4
+      - uses: actions/setup-dotnet@v6
         with:
-          dotnet-version: 10.0.x
+          dotnet-version: 11.0.x
 
-      - name: Build solution (zero warnings)
+      - name: Build solution (.NET 11, zero warnings)
         run: dotnet build DualAudio.slnx -c Release
 
-      - name: Run unit and headless UI tests
-        run: dotnet test DualAudio.slnx -c Release --no-build --verbosity normal
+      - name: Run unit and headless UI tests (xUnit v3)
+        run: dotnet run --project tests/DualAudio.Tests/DualAudio.Tests.csproj -c Release --no-build
 
-      - name: Publish single-file Native AOT (win-x64)
+      - name: Publish single-file Native AOT app (win-x64)
         run: |
           dotnet publish src/DualAudio/DualAudio.csproj -c Release -r win-x64 -o publish/win-x64
           ls -lh publish/win-x64
 
-      - name: Run CushtyUI headless verification on Native AOT executable
+      - name: Publish and run Native AOT DSP perf & allocation benchmarks (win-x64)
         run: |
-          ./publish/win-x64/DualAudio.exe --headless -c 'check; sweep; click "Start Routing" button; check; click "Mute Output A" switch; check; click "Stop Routing" button; check; shot dualaudio.png' | tee headless.txt
+          dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r win-x64 -o publish/perf-win-x64
+          ./publish/perf-win-x64/DualAudio.Benchmarks.exe | tee perf-windows-aot.txt
+
+      - name: Run CushtyUI headless & allocation verification on Native AOT executable
+        run: |
+          ./publish/win-x64/DualAudio.exe --headless -c 'check; sweep; click "Start Routing" button; check; click "Mute Output A" switch; check; click "Mute Output A" switch; click "Output A Volume" slider; key right; key left; click "Output A Sync Delay" slider; key right; key left; click "Stop Routing" button; check; alloc click "Start Routing" button; alloc click "Mute Output A" switch; alloc click "Mute Output A" switch; alloc click "Output A Volume" slider; alloc key right; alloc key left; alloc click "Output A Sync Delay" slider; alloc key right; alloc key left; alloc click "Stop Routing" button; shot dualaudio.png' | tee headless.txt
           if grep -E "problem\(s\)|error:" headless.txt || ! grep -q "no problems" headless.txt; then
             echo "Headless verification reported issues!"
             exit 1
           fi
 
-      - name: Upload Native AOT executable and verification artifacts
-        uses: actions/upload-artifact@v4
+      - name: Upload Native AOT executable, perf report, and verification artifacts
+        uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: DualAudio-win-x64-aot
+          name: DualAudio-net11-win-x64-aot
           path: |
             publish/win-x64/DualAudio.exe
+            perf-windows-aot.txt
             dualaudio.png
             headless.txt
           if-no-files-found: ignore

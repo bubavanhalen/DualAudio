@@ -25,8 +25,13 @@ public sealed class AudioRouter : IAudioRouter
     // Reusable float scratch buffer owned exclusively by the capture callback thread.
     private float[] _captureFloatScratch = [];
 
-    private OutputSlot _slotA = new("Output A");
-    private OutputSlot _slotB = new("Output B");
+    // Cached status strings built once per session so live mute/state updates allocate 0 bytes.
+    private string _cachedRunningText = "Running";
+    private string _cachedOutputADisconnectedText = "Running (Output A disconnected)";
+    private string _cachedOutputBDisconnectedText = "Running (Output B disconnected)";
+
+    private readonly OutputSlot _slotA = new("Output A");
+    private readonly OutputSlot _slotB = new("Output B");
 
     private bool _isRunning;
     private bool _disposed;
@@ -34,7 +39,16 @@ public sealed class AudioRouter : IAudioRouter
 
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
 
-    public RouterStatusSnapshot Status => Volatile.Read(ref _status);
+    public RouterStatusSnapshot Status
+    {
+        get
+        {
+            using (_sync.EnterScope())
+            {
+                return _status;
+            }
+        }
+    }
 
     public event Action<RouterStatusSnapshot>? StatusChanged;
 
@@ -83,16 +97,19 @@ public sealed class AudioRouter : IAudioRouter
                 using var enumerator = new MMDeviceEnumerator();
                 _sourceDevice = GetActiveDevice(enumerator, sourceDeviceId, "Source device");
 
-                // Shared-mode WASAPI loopback requires polling sync for reliable delivery across Windows audio drivers.
+                // Shared-mode WASAPI loopback uses polling sync for reliability across all Windows drivers,
+                // and WithHiddenFromVolumeMixer (NAudio 3.5) prevents cluttering Windows Volume Mixer.
                 _recorder = new WasapiRecorderBuilder()
                     .WithDevice(_sourceDevice)
                     .WithLoopbackCapture()
                     .WithPollingSync()
                     .WithBufferLength(LoopbackBufferMs)
                     .WithMmcssThreadPriority("Pro Audio")
+                    .WithHiddenFromVolumeMixer()
                     .Build();
 
                 _sourceFormat = _recorder.WaveFormat;
+                CacheSessionStatusStringsLocked(_sourceFormat.SampleRate);
 
                 int initialScratchSamples = Math.Max(4096, (_sourceFormat.SampleRate / 5) * _sourceFormat.Channels);
                 if (_captureFloatScratch.Length < initialScratchSamples)
@@ -112,7 +129,7 @@ public sealed class AudioRouter : IAudioRouter
                 {
                     StopCoreLocked();
                     snapshot = BuildErrorSnapshot(initWarning ?? "Failed to initialize output audio devices.");
-                    Volatile.Write(ref _status, snapshot);
+                    _status = snapshot;
                     goto Publish;
                 }
 
@@ -122,13 +139,13 @@ public sealed class AudioRouter : IAudioRouter
 
                 _isRunning = true;
                 snapshot = BuildRunningSnapshotLocked(initWarning);
-                Volatile.Write(ref _status, snapshot);
+                _status = snapshot;
             }
             catch (Exception ex)
             {
                 StopCoreLocked();
                 snapshot = BuildErrorSnapshot(FormatFriendlyAudioError("Could not start audio routing", ex));
-                Volatile.Write(ref _status, snapshot);
+                _status = snapshot;
                 goto Publish;
             }
         }
@@ -146,7 +163,7 @@ public sealed class AudioRouter : IAudioRouter
         {
             StopCoreLocked();
             snapshot = RouterStatusSnapshot.Stopped;
-            Volatile.Write(ref _status, snapshot);
+            _status = snapshot;
         }
 
         StatusChanged?.Invoke(snapshot);
@@ -160,7 +177,8 @@ public sealed class AudioRouter : IAudioRouter
 
     public void NotifyDevicesChanged()
     {
-        RouterStatusSnapshot? updated = null;
+        bool shouldPublish = false;
+        RouterStatusSnapshot updated = default;
 
         using (_sync.EnterScope())
         {
@@ -195,7 +213,8 @@ public sealed class AudioRouter : IAudioRouter
                 if (recovered)
                 {
                     updated = BuildRunningSnapshotLocked(warning);
-                    Volatile.Write(ref _status, updated);
+                    _status = updated;
+                    shouldPublish = true;
                 }
             }
             catch
@@ -204,7 +223,7 @@ public sealed class AudioRouter : IAudioRouter
             }
         }
 
-        if (updated != null)
+        if (shouldPublish)
         {
             StatusChanged?.Invoke(updated);
         }
@@ -212,19 +231,27 @@ public sealed class AudioRouter : IAudioRouter
 
     private void UpdateSlot(OutputSlot slot, float gain, int delayMs, bool isMuted)
     {
-        RouterStatusSnapshot? updated = null;
+        // Zero-allocation, lock-free fast path for live gain and delay slider updates.
+        bool muteChanged = slot.UpdateSettingsLockFree(gain, delayMs, isMuted);
+        if (!muteChanged)
+        {
+            return;
+        }
+
+        bool shouldPublish = false;
+        RouterStatusSnapshot updated = default;
 
         using (_sync.EnterScope())
         {
-            slot.UpdateSettings(gain, delayMs, isMuted);
             if (_isRunning)
             {
-                updated = BuildRunningSnapshotLocked(Status.ErrorMessage);
-                Volatile.Write(ref _status, updated);
+                updated = BuildRunningSnapshotLocked(_status.ErrorMessage);
+                _status = updated;
+                shouldPublish = true;
             }
         }
 
-        if (updated != null)
+        if (shouldPublish)
         {
             StatusChanged?.Invoke(updated);
         }
@@ -276,7 +303,6 @@ public sealed class AudioRouter : IAudioRouter
             }
         }
 
-        // Snapshot volatile pipeline references without locking on the real-time capture thread.
         BufferedOutputPipeline? pipelineA = Volatile.Read(ref _slotA.LivePipeline);
         BufferedOutputPipeline? pipelineB = Volatile.Read(ref _slotB.LivePipeline);
 
@@ -292,13 +318,13 @@ public sealed class AudioRouter : IAudioRouter
             return;
         }
 
-        // Marshal teardown off the WASAPI capture thread to avoid joining the current thread.
         _ = Task.Run(() => HandleCaptureFault(session, args.Exception));
     }
 
     private void HandleCaptureFault(long session, Exception exception)
     {
-        RouterStatusSnapshot? snapshot = null;
+        bool shouldPublish = false;
+        RouterStatusSnapshot snapshot = default;
 
         using (_sync.EnterScope())
         {
@@ -310,10 +336,11 @@ public sealed class AudioRouter : IAudioRouter
             StopCoreLocked();
             string message = FormatFriendlyAudioError("Source loopback device disconnected", exception);
             snapshot = BuildErrorSnapshot(message);
-            Volatile.Write(ref _status, snapshot);
+            _status = snapshot;
+            shouldPublish = true;
         }
 
-        if (snapshot != null)
+        if (shouldPublish)
         {
             StatusChanged?.Invoke(snapshot);
         }
@@ -326,13 +353,13 @@ public sealed class AudioRouter : IAudioRouter
             return;
         }
 
-        // Marshal teardown off the WASAPI playback thread so Dispose can safely join it.
         _ = Task.Run(() => HandleOutputFault(session, slot, args.Exception));
     }
 
     private void HandleOutputFault(long session, OutputSlot slot, Exception exception)
     {
-        RouterStatusSnapshot? snapshot = null;
+        bool shouldPublish = false;
+        RouterStatusSnapshot snapshot = default;
 
         using (_sync.EnterScope())
         {
@@ -346,10 +373,11 @@ public sealed class AudioRouter : IAudioRouter
             slot.LastError = FormatFriendlyAudioError($"{slot.Name} disconnected", exception);
 
             snapshot = BuildRunningSnapshotLocked(slot.LastError);
-            Volatile.Write(ref _status, snapshot);
+            _status = snapshot;
+            shouldPublish = true;
         }
 
-        if (snapshot != null)
+        if (shouldPublish)
         {
             StatusChanged?.Invoke(snapshot);
         }
@@ -468,6 +496,14 @@ public sealed class AudioRouter : IAudioRouter
         _sourceFormat = null;
     }
 
+    private void CacheSessionStatusStringsLocked(int sampleRate)
+    {
+        string rateLabel = FormatRate(sampleRate);
+        _cachedRunningText = $"Running — {rateLabel}";
+        _cachedOutputADisconnectedText = $"Running — {rateLabel} (Output A disconnected)";
+        _cachedOutputBDisconnectedText = $"Running — {rateLabel} (Output B disconnected)";
+    }
+
     private RouterStatusSnapshot BuildRunningSnapshotLocked(string? warningOrError)
     {
         int srcRate = _sourceFormat?.SampleRate ?? 0;
@@ -476,24 +512,22 @@ public sealed class AudioRouter : IAudioRouter
         OutputPipelineState stateA = _slotA.ComputeDisplayState();
         OutputPipelineState stateB = _slotB.ComputeDisplayState();
 
-        string rateLabel = FormatRate(srcRate);
         string statusText;
-
         if (stateA == OutputPipelineState.Disconnected && stateB == OutputPipelineState.Disconnected)
         {
             statusText = "Waiting for outputs to reconnect…";
         }
         else if (stateA == OutputPipelineState.Disconnected)
         {
-            statusText = $"Running — {rateLabel} (Output A disconnected)";
+            statusText = _cachedOutputADisconnectedText;
         }
         else if (stateB == OutputPipelineState.Disconnected)
         {
-            statusText = $"Running — {rateLabel} (Output B disconnected)";
+            statusText = _cachedOutputBDisconnectedText;
         }
         else
         {
-            statusText = $"Running — {rateLabel}";
+            statusText = _cachedRunningText;
         }
 
         return new RouterStatusSnapshot(
@@ -511,7 +545,11 @@ public sealed class AudioRouter : IAudioRouter
     private void PublishStoppedError(string message)
     {
         RouterStatusSnapshot snapshot = BuildErrorSnapshot(message);
-        Volatile.Write(ref _status, snapshot);
+        using (_sync.EnterScope())
+        {
+            _status = snapshot;
+        }
+
         StatusChanged?.Invoke(snapshot);
     }
 
@@ -526,23 +564,21 @@ public sealed class AudioRouter : IAudioRouter
         OutputBState: OutputPipelineState.Idle,
         OutputBSampleRate: 0);
 
-    private static string FormatRate(int sampleRate)
+    private static string FormatRate(int sampleRate) => sampleRate switch
     {
-        if (sampleRate <= 0)
-        {
-            return "Active";
-        }
-
-        return (sampleRate % 1000) == 0
-            ? $"{sampleRate / 1000} kHz"
-            : $"{sampleRate / 1000.0:0.#} kHz";
-    }
+        <= 0 => "Active",
+        44100 => "44.1 kHz",
+        48000 => "48 kHz",
+        96000 => "96 kHz",
+        192000 => "192 kHz",
+        _ when (sampleRate % 1000) == 0 => $"{sampleRate / 1000} kHz",
+        _ => $"{sampleRate / 1000.0:0.#} kHz",
+    };
 
     private static string FormatFriendlyAudioError(string prefix, Exception exception)
     {
         if (exception is COMException comEx)
         {
-            // Common WASAPI HRESULTs translated into user-friendly explanations.
             const int AudclntEDeviceInvalidated = unchecked((int)0x88890004);
             const int AudclntEDeviceInUse = unchecked((int)0x8889000A);
             const int AudclntEExclusiveModeNotAllowed = unchecked((int)0x8889000E);
@@ -574,22 +610,26 @@ public sealed class AudioRouter : IAudioRouter
 
             _disposed = true;
             StopCoreLocked();
-            Volatile.Write(ref _status, RouterStatusSnapshot.Stopped);
+            _status = RouterStatusSnapshot.Stopped;
         }
     }
 
     private sealed class OutputSlot(string name)
     {
+        private float _gain = BufferedOutputPipeline.DefaultGain;
+        private int _delayMs;
+        private bool _isMuted;
+
         public string Name { get; } = name;
         public string? DeviceId { get; private set; }
-        public float Gain { get; private set; } = BufferedOutputPipeline.DefaultGain;
-        public int DelayMs { get; private set; }
-        public bool IsMuted { get; private set; }
+        public float Gain => Volatile.Read(ref _gain);
+        public int DelayMs => Volatile.Read(ref _delayMs);
+        public bool IsMuted => Volatile.Read(ref _isMuted);
         public int SampleRate { get; set; }
         public OutputPipelineState State { get; set; } = OutputPipelineState.Idle;
         public string? LastError { get; set; }
 
-        // Accessed lock-free on the real-time capture callback thread.
+        // Accessed lock-free on the real-time capture callback thread and live UI slider updates.
         public BufferedOutputPipeline? LivePipeline;
 
         public BufferedOutputPipeline? Pipeline => LivePipeline;
@@ -602,25 +642,30 @@ public sealed class AudioRouter : IAudioRouter
         public void Configure(OutputChannelSettings settings)
         {
             DeviceId = settings.DeviceId;
-            Gain = Math.Clamp(settings.Gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
-            DelayMs = Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
-            IsMuted = settings.IsMuted;
+            Volatile.Write(ref _gain, Math.Clamp(settings.Gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain));
+            Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
+            Volatile.Write(ref _isMuted, settings.IsMuted);
             LastError = null;
         }
 
-        public void UpdateSettings(float gain, int delayMs, bool isMuted)
+        public bool UpdateSettingsLockFree(float gain, int delayMs, bool isMuted)
         {
-            Gain = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
-            DelayMs = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
-            IsMuted = isMuted;
+            float clampedGain = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+            int clampedDelay = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+
+            Volatile.Write(ref _gain, clampedGain);
+            Volatile.Write(ref _delayMs, clampedDelay);
+            bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
 
             BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
             if (pipeline != null)
             {
-                pipeline.Gain = Gain;
-                pipeline.DelayMs = DelayMs;
-                pipeline.IsMuted = IsMuted;
+                pipeline.Gain = clampedGain;
+                pipeline.DelayMs = clampedDelay;
+                pipeline.IsMuted = isMuted;
             }
+
+            return previousMute != isMuted;
         }
 
         public void SetActivePipeline(BufferedOutputPipeline pipeline, int sampleRate)

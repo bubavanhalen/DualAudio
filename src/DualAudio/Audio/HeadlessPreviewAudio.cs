@@ -6,7 +6,7 @@ namespace DualAudio.Audio;
 /// </summary>
 public sealed class HeadlessDeviceService : IAudioDeviceService
 {
-    private readonly List<AudioDeviceInfo> _devices =
+    private readonly AudioDeviceInfo[] _devices =
     [
         new AudioDeviceInfo("sim-vbcable", "CABLE Input (VB-Audio Virtual Cable)", 48000, 2, IsDefault: true),
         new AudioDeviceInfo("sim-airpods", "AirPods Pro Stereo (Bluetooth)", 44100, 2, IsDefault: false),
@@ -26,7 +26,7 @@ public sealed class HeadlessDeviceService : IAudioDeviceService
 }
 
 /// <summary>
-/// Simulated audio router used only in headless UI verification mode (--headless)
+/// Zero-allocation simulated audio router used only in headless UI verification mode (--headless)
 /// or UI unit tests to exercise Start/Stop, validation, mute, gain, and sync delay without hardware.
 /// </summary>
 public sealed class HeadlessAudioRouter : IAudioRouter
@@ -40,6 +40,7 @@ public sealed class HeadlessAudioRouter : IAudioRouter
     private int _rateSource;
     private int _rateA;
     private int _rateB;
+    private string _cachedRunningText = "Running — 48 kHz";
 
     public HeadlessAudioRouter(IAudioDeviceService deviceService)
     {
@@ -91,6 +92,7 @@ public sealed class HeadlessAudioRouter : IAudioRouter
         _rateSource = FindRate(devices, sourceDeviceId, 48000);
         _rateA = _hasA ? FindRate(devices, outputA.DeviceId!, 44100) : 0;
         _rateB = _hasB ? FindRate(devices, outputB.DeviceId!, 48000) : 0;
+        _cachedRunningText = FormatRunningRate(_rateSource);
 
         LastGainA = outputA.Gain;
         LastDelayMsA = outputA.DelayMs;
@@ -114,8 +116,9 @@ public sealed class HeadlessAudioRouter : IAudioRouter
     {
         LastGainA = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
         LastDelayMsA = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        bool muteChanged = _mutedA != isMuted;
         _mutedA = isMuted;
-        if (_status.IsRunning)
+        if (muteChanged && _status.IsRunning)
         {
             PublishRunning();
         }
@@ -125,8 +128,9 @@ public sealed class HeadlessAudioRouter : IAudioRouter
     {
         LastGainB = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
         LastDelayMsB = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
+        bool muteChanged = _mutedB != isMuted;
         _mutedB = isMuted;
-        if (_status.IsRunning)
+        if (muteChanged && _status.IsRunning)
         {
             PublishRunning();
         }
@@ -143,15 +147,11 @@ public sealed class HeadlessAudioRouter : IAudioRouter
 
     private void PublishRunning()
     {
-        string rateLabel = (_rateSource % 1000) == 0
-            ? $"{_rateSource / 1000} kHz"
-            : $"{_rateSource / 1000.0:0.#} kHz";
-
         _status = new RouterStatusSnapshot(
             IsRunning: true,
             SourceSampleRate: _rateSource,
             SourceChannels: 2,
-            StatusText: $"Running — {rateLabel}",
+            StatusText: _cachedRunningText,
             ErrorMessage: null,
             OutputAState: !_hasA ? OutputPipelineState.Disabled : _mutedA ? OutputPipelineState.Muted : OutputPipelineState.Active,
             OutputASampleRate: _rateA,
@@ -176,6 +176,16 @@ public sealed class HeadlessAudioRouter : IAudioRouter
 
         StatusChanged?.Invoke(_status);
     }
+
+    private static string FormatRunningRate(int sampleRate) => sampleRate switch
+    {
+        48000 => "Running — 48 kHz",
+        44100 => "Running — 44.1 kHz",
+        96000 => "Running — 96 kHz",
+        192000 => "Running — 192 kHz",
+        _ when (sampleRate % 1000) == 0 => $"Running — {sampleRate / 1000} kHz",
+        _ => $"Running — {sampleRate / 1000.0:0.#} kHz",
+    };
 
     private static int FindRate(IReadOnlyList<AudioDeviceInfo> devices, string id, int fallback)
     {

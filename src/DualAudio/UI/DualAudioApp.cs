@@ -33,8 +33,10 @@ public sealed partial class DualAudioApp : App
 
     private bool _mutedA;
     private bool _mutedB;
+    private readonly Lock _statusSync = new();
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
-    private RouterStatusSnapshot? _pendingStatus;
+    private RouterStatusSnapshot _pendingStatus;
+    private bool _hasPendingStatus;
     private string? _errorMessage;
     private bool _disposed;
 
@@ -363,10 +365,16 @@ public sealed partial class DualAudioApp : App
     [Command]
     private void SyncRouterStatus()
     {
-        RouterStatusSnapshot? latest = Interlocked.Exchange(ref _pendingStatus, null);
-        if (latest == null)
+        RouterStatusSnapshot latest;
+        using (_statusSync.EnterScope())
         {
-            return;
+            if (!_hasPendingStatus)
+            {
+                return;
+            }
+
+            latest = _pendingStatus;
+            _hasPendingStatus = false;
         }
 
         _status = latest;
@@ -428,29 +436,29 @@ public sealed partial class DualAudioApp : App
     }
 
     [Command]
-    private void OutputAVolumeChanged() => PushOutputASettings();
+    private void OutputAVolumeChanged() => PushOutputASettings(refreshStatus: false);
 
     [Command]
-    private void OutputBVolumeChanged() => PushOutputBSettings();
+    private void OutputBVolumeChanged() => PushOutputBSettings(refreshStatus: false);
 
     [Command]
-    private void OutputADelayChanged() => PushOutputASettings();
+    private void OutputADelayChanged() => PushOutputASettings(refreshStatus: false);
 
     [Command]
-    private void OutputBDelayChanged() => PushOutputBSettings();
+    private void OutputBDelayChanged() => PushOutputBSettings(refreshStatus: false);
 
     [Command]
     private void ToggleMuteA()
     {
         _mutedA = !_mutedA;
-        PushOutputASettings();
+        PushOutputASettings(refreshStatus: true);
     }
 
     [Command]
     private void ToggleMuteB()
     {
         _mutedB = !_mutedB;
-        PushOutputBSettings();
+        PushOutputBSettings(refreshStatus: true);
     }
 
     [Command]
@@ -459,22 +467,30 @@ public sealed partial class DualAudioApp : App
         _errorMessage = null;
     }
 
-    private void PushOutputASettings()
+    private void PushOutputASettings(bool refreshStatus)
     {
         _router.UpdateOutputA(
             gain: _volumeA.Value / 100.0f,
             delayMs: (int)MathF.Round(_delayA.Value),
             isMuted: _mutedA);
-        _status = _router.Status;
+
+        if (refreshStatus)
+        {
+            _status = _router.Status;
+        }
     }
 
-    private void PushOutputBSettings()
+    private void PushOutputBSettings(bool refreshStatus)
     {
         _router.UpdateOutputB(
             gain: _volumeB.Value / 100.0f,
             delayMs: (int)MathF.Round(_delayB.Value),
             isMuted: _mutedB);
-        _status = _router.Status;
+
+        if (refreshStatus)
+        {
+            _status = _router.Status;
+        }
     }
 
     private void OnSystemDevicesChanged()
@@ -492,7 +508,12 @@ public sealed partial class DualAudioApp : App
             return;
         }
 
-        Interlocked.Exchange(ref _pendingStatus, snapshot);
+        using (_statusSync.EnterScope())
+        {
+            _pendingStatus = snapshot;
+            _hasPendingStatus = true;
+        }
+
         Post(SyncRouterStatusCommand);
     }
 
