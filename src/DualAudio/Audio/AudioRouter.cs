@@ -36,6 +36,7 @@ public sealed class AudioRouter : IAudioRouter
     private bool _isRunning;
     private bool _disposed;
     private long _sessionId;
+    private float _sourcePeak;
 
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
 
@@ -229,6 +230,22 @@ public sealed class AudioRouter : IAudioRouter
         }
     }
 
+    public AudioLevels ReadLevels()
+    {
+        if (!Volatile.Read(ref _isRunning))
+        {
+            return AudioLevels.Zero;
+        }
+
+        float src = Volatile.Read(ref _sourcePeak);
+        BufferedOutputPipeline? pipeA = Volatile.Read(ref _slotA.LivePipeline);
+        BufferedOutputPipeline? pipeB = Volatile.Read(ref _slotB.LivePipeline);
+        return new AudioLevels(
+            SourcePeak: src,
+            OutputAPeak: pipeA?.PeakLevel ?? 0.0f,
+            OutputBPeak: pipeB?.PeakLevel ?? 0.0f);
+    }
+
     private void UpdateSlot(OutputSlot slot, float gain, int delayMs, bool isMuted)
     {
         // Zero-allocation, lock-free fast path for live gain and delay slider updates.
@@ -307,6 +324,11 @@ public sealed class AudioRouter : IAudioRouter
         BufferedOutputPipeline? pipelineB = Volatile.Read(ref _slotB.LivePipeline);
 
         ReadOnlySpan<float> readySamples = floatSpan[..(frameCount * channels)];
+        Volatile.Write(
+            ref _sourcePeak,
+            (flags & AudioClientBufferFlags.Silent) != 0
+                ? 0.0f
+                : BufferedOutputPipeline.ComputePeakNormalized(readySamples));
         pipelineA?.WriteSourceSamples(readySamples, frameCount);
         pipelineB?.WriteSourceSamples(readySamples, frameCount);
     }
@@ -469,7 +491,8 @@ public sealed class AudioRouter : IAudioRouter
 
     private void StopCoreLocked()
     {
-        _isRunning = false;
+        Volatile.Write(ref _isRunning, false);
+        Volatile.Write(ref _sourcePeak, 0.0f);
         _sessionId++;
 
         WasapiRecorder? recorder = _recorder;

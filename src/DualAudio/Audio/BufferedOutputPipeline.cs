@@ -30,6 +30,7 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
 
     private float _targetGain;
     private float _currentGain;
+    private float _peakLevel;
     private bool _isMuted;
     private bool _disposed;
 
@@ -127,6 +128,11 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
     public long UnderrunCount => _ringBuffer.UnderrunCount;
 
     /// <summary>
+    /// Latest lock-free normalized output peak level in [0..1] computed on the audio render callback.
+    /// </summary>
+    public float PeakLevel => Volatile.Read(ref _peakLevel);
+
+    /// <summary>
     /// Attaches the owning Windows <see cref="MMDevice"/> and <see cref="WasapiPlayer"/>
     /// so <see cref="Dispose"/> deterministically stops playback and releases COM objects.
     /// </summary>
@@ -173,6 +179,7 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
     {
         _ringBuffer.Reset();
         _resampler?.Reset();
+        Volatile.Write(ref _peakLevel, 0.0f);
     }
 
     /// <summary>
@@ -208,7 +215,58 @@ public sealed class BufferedOutputPipeline : IWaveProvider, IDisposable
         }
 
         ApplyGainAndMute(outputSamples, requestedFrames);
+        Volatile.Write(ref _peakLevel, ComputePeakNormalized(outputSamples));
         return totalSamples * sizeof(float);
+    }
+
+    /// <summary>
+    /// SIMD-accelerated peak magnitude measurement clamped to [0..1] with zero allocations.
+    /// </summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static float ComputePeakNormalized(ReadOnlySpan<float> samples)
+    {
+        int length = samples.Length;
+        if (length == 0)
+        {
+            return 0.0f;
+        }
+
+        int i = 0;
+        float peak = 0.0f;
+
+        if (Vector.IsHardwareAccelerated && length >= Vector<float>.Count)
+        {
+            int width = Vector<float>.Count;
+            var maxVec = Vector<float>.Zero;
+            int limit = length - width;
+
+            while (i <= limit)
+            {
+                Vector<float> absVec = Vector.Abs(new Vector<float>(samples.Slice(i, width)));
+                maxVec = Vector.Max(maxVec, absVec);
+                i += width;
+            }
+
+            for (int lane = 0; lane < width; lane++)
+            {
+                float v = maxVec[lane];
+                if (v > peak)
+                {
+                    peak = v;
+                }
+            }
+        }
+
+        for (; i < length; i++)
+        {
+            float v = MathF.Abs(samples[i]);
+            if (v > peak)
+            {
+                peak = v;
+            }
+        }
+
+        return Math.Clamp(peak, 0.0f, 1.0f);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -14,7 +14,8 @@
     <AssemblyTitle>DualAudio</AssemblyTitle>
     <Product>DualAudio</Product>
     <Description>Cross-platform Native AOT desktop app routing system audio simultaneously to two Bluetooth headphones with native system tray support.</Description>
-    <Version>0.3.0</Version>
+    <Version>0.4.0</Version>
+    <ApplicationIcon>Assets/DualAudio.ico</ApplicationIcon>
   </PropertyGroup>
 
   <ItemGroup>

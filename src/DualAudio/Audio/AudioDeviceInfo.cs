@@ -57,3 +57,14 @@ public readonly record struct RouterStatusSnapshot(
         OutputBState: OutputPipelineState.Idle,
         OutputBSampleRate: 0);
 }
+
+/// <summary>
+/// Lock-free normalized peak audio levels in [0, 1] for live studio VU meter animation.
+/// </summary>
+public readonly record struct AudioLevels(
+    float SourcePeak,
+    float OutputAPeak,
+    float OutputBPeak)
+{
+    public static AudioLevels Zero { get; } = new(0f, 0f, 0f);
+}

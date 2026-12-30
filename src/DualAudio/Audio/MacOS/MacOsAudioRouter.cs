@@ -33,6 +33,7 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
 
     private bool _isRunning;
     private bool _disposed;
+    private float _sourcePeak;
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
 
     public MacOsAudioRouter(IAudioDeviceService deviceService)
@@ -263,6 +264,22 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
         }
     }
 
+    public AudioLevels ReadLevels()
+    {
+        if (!Volatile.Read(ref _isRunning))
+        {
+            return AudioLevels.Zero;
+        }
+
+        float src = Volatile.Read(ref _sourcePeak);
+        BufferedOutputPipeline? pipeA = Volatile.Read(ref _slotA.LivePipeline);
+        BufferedOutputPipeline? pipeB = Volatile.Read(ref _slotB.LivePipeline);
+        return new AudioLevels(
+            SourcePeak: src,
+            OutputAPeak: pipeA?.PeakLevel ?? 0.0f,
+            OutputBPeak: pipeB?.PeakLevel ?? 0.0f);
+    }
+
     private void UpdateSlot(MacOutputSlot slot, float gain, int delayMs, bool isMuted)
     {
         bool muteChanged = slot.UpdateSettingsLockFree(gain, delayMs, isMuted);
@@ -316,6 +333,7 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
         if (frameCount > 0 && buffer->AudioData != null)
         {
             var floatSpan = new ReadOnlySpan<float>(buffer->AudioData, frameCount * channels);
+            Volatile.Write(ref self._sourcePeak, BufferedOutputPipeline.ComputePeakNormalized(floatSpan));
             BufferedOutputPipeline? pipeA = Volatile.Read(ref self._slotA.LivePipeline);
             BufferedOutputPipeline? pipeB = Volatile.Read(ref self._slotB.LivePipeline);
             pipeA?.WriteSourceSamples(floatSpan, frameCount);
@@ -468,6 +486,7 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
     private void StopCoreLocked()
     {
         Volatile.Write(ref _isRunning, false);
+        Volatile.Write(ref _sourcePeak, 0.0f);
 
         nint inQueue = Interlocked.Exchange(ref _inputQueue, 0);
         if (inQueue != 0)

@@ -140,6 +140,19 @@ public sealed class HeadlessAudioRouter : IAudioRouter
     {
     }
 
+    public AudioLevels ReadLevels()
+    {
+        if (!_status.IsRunning)
+        {
+            return AudioLevels.Zero;
+        }
+
+        const float sourcePeak = 0.72f;
+        float peakA = (!_hasA || _mutedA) ? 0.0f : Math.Clamp(sourcePeak * LastGainA, 0.0f, 1.0f);
+        float peakB = (!_hasB || _mutedB) ? 0.0f : Math.Clamp(sourcePeak * LastGainB, 0.0f, 1.0f);
+        return new AudioLevels(sourcePeak, peakA, peakB);
+    }
+
     public void Dispose()
     {
         _status = RouterStatusSnapshot.Stopped;

@@ -123,12 +123,91 @@ public sealed class DeviceService : IAudioDeviceService
         try
         {
             string name = device.FriendlyName;
-            return string.IsNullOrWhiteSpace(name) ? fallbackId : name.Trim();
+            if (!IsMissingOrUnknownName(name))
+            {
+                return name.Trim();
+            }
         }
         catch
         {
-            return fallbackId;
+            // Fall through to explicit property-store lookup below.
         }
+
+        try
+        {
+            PropertyStore? props = device.Properties;
+            if (props != null)
+            {
+                if (props.TryGetValue(PropertyKeys.PKEY_Device_FriendlyName, out string? friendly)
+                    && !IsMissingOrUnknownName(friendly))
+                {
+                    return friendly!.Trim();
+                }
+
+                props.TryGetValue(PropertyKeys.PKEY_Device_DeviceDesc, out string? desc);
+                props.TryGetValue(PropertyKeys.PKEY_DeviceInterface_FriendlyName, out string? iface);
+
+                bool hasDesc = !IsMissingOrUnknownName(desc);
+                bool hasIface = !IsMissingOrUnknownName(iface);
+
+                if (hasDesc && hasIface)
+                {
+                    return $"{desc!.Trim()} ({iface!.Trim()})";
+                }
+
+                if (hasDesc)
+                {
+                    return desc!.Trim();
+                }
+
+                if (hasIface)
+                {
+                    return iface!.Trim();
+                }
+            }
+        }
+        catch
+        {
+            // Property store access can fail on virtual or restricted endpoints.
+        }
+
+        try
+        {
+            string deviceName = device.DeviceFriendlyName;
+            if (!IsMissingOrUnknownName(deviceName))
+            {
+                return deviceName.Trim();
+            }
+        }
+        catch
+        {
+            // Fall back to sanitized endpoint identifier.
+        }
+
+        return FormatFallbackEndpointName(fallbackId);
+    }
+
+    private static bool IsMissingOrUnknownName(string? value) =>
+        string.IsNullOrWhiteSpace(value)
+        || string.Equals(value.Trim(), "Unknown", StringComparison.OrdinalIgnoreCase);
+
+    private static string FormatFallbackEndpointName(string endpointId)
+    {
+        if (string.IsNullOrWhiteSpace(endpointId))
+        {
+            return "Audio Device";
+        }
+
+        int lastDot = endpointId.LastIndexOf('.');
+        string tail = lastDot >= 0 && lastDot + 1 < endpointId.Length
+            ? endpointId[(lastDot + 1)..]
+            : endpointId;
+        if (tail.Length > 12)
+        {
+            tail = tail[^8..];
+        }
+
+        return $"Audio Endpoint ({tail})";
     }
 
     private static (int SampleRate, int Channels) SafeGetMixFormat(MMDevice device)

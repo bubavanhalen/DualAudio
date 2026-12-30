@@ -49,12 +49,20 @@ using (deviceService)
     var window = new WindowOptions
     {
         Title = "DualAudio",
-        Width = 780,
-        Height = 640,
-        MinWidth = 420,
-        MinHeight = 460,
+        Width = 840,
+        Height = 616,
+        MinWidth = 440,
+        MinHeight = 500,
+        Frame = WindowFrame.Custom,
+        DesktopBlur = true,
+    };
+
+    var desktop = new DesktopOptions
+    {
+        AppId = "dev.dualaudio.app",
+        Icon = TrayIconBitmap.EncodePng(isLive: false, size: 64),
     };
 
     var app = new DualAudioApp(deviceService, router, trayService);
-    return DesktopHost.Run(app, window);
+    return DesktopHost.Run(app, window, desktop);
 }

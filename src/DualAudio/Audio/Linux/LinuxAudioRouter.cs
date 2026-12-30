@@ -35,6 +35,7 @@ public sealed class LinuxAudioRouter : IAudioRouter
     private bool _isRunning;
     private bool _disposed;
     private long _sessionId;
+    private float _sourcePeak;
     private RouterStatusSnapshot _status = RouterStatusSnapshot.Stopped;
 
     public LinuxAudioRouter(IAudioDeviceService deviceService)
@@ -229,6 +230,22 @@ public sealed class LinuxAudioRouter : IAudioRouter
         }
     }
 
+    public AudioLevels ReadLevels()
+    {
+        if (!Volatile.Read(ref _isRunning))
+        {
+            return AudioLevels.Zero;
+        }
+
+        float src = Volatile.Read(ref _sourcePeak);
+        BufferedOutputPipeline? pipeA = Volatile.Read(ref _slotA.LivePipeline);
+        BufferedOutputPipeline? pipeB = Volatile.Read(ref _slotB.LivePipeline);
+        return new AudioLevels(
+            SourcePeak: src,
+            OutputAPeak: pipeA?.PeakLevel ?? 0.0f,
+            OutputBPeak: pipeB?.PeakLevel ?? 0.0f);
+    }
+
     private void UpdateSlot(LinuxOutputSlot slot, float gain, int delayMs, bool isMuted)
     {
         bool muteChanged = slot.UpdateSettingsLockFree(gain, delayMs, isMuted);
@@ -274,6 +291,7 @@ public sealed class LinuxAudioRouter : IAudioRouter
             }
 
             ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(rawBuffer);
+            Volatile.Write(ref _sourcePeak, BufferedOutputPipeline.ComputePeakNormalized(samples));
             BufferedOutputPipeline? pipeA = Volatile.Read(ref _slotA.LivePipeline);
             BufferedOutputPipeline? pipeB = Volatile.Read(ref _slotB.LivePipeline);
             pipeA?.WriteSourceSamples(samples, framesPerBlock);
@@ -424,7 +442,8 @@ public sealed class LinuxAudioRouter : IAudioRouter
 
     private void StopCoreLocked()
     {
-        _isRunning = false;
+        Volatile.Write(ref _isRunning, false);
+        Volatile.Write(ref _sourcePeak, 0.0f);
         _sessionId++;
 
         CancellationTokenSource? cts = _sessionCts;

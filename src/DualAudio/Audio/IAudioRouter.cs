@@ -40,4 +40,9 @@ public interface IAudioRouter : IDisposable
     /// Notifies the router that Windows audio endpoint states changed so disconnected outputs can recover.
     /// </summary>
     void NotifyDevicesChanged();
+
+    /// <summary>
+    /// Reads current lock-free normalized peak audio levels [0..1] for live UI metering (0 B allocated).
+    /// </summary>
+    AudioLevels ReadLevels();
 }
