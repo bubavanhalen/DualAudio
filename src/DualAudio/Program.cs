@@ -62,10 +62,10 @@ using (deviceService)
     var window = new WindowOptions
     {
         Title = "DualAudio",
-        Width = 840,
-        Height = 616,
+        Width = 820,
+        Height = 532,
         MinWidth = 440,
-        MinHeight = 500,
+        MinHeight = 470,
         Frame = WindowFrame.Custom,
         DesktopBlur = true,
     };
