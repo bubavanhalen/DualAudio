@@ -1,0 +1,8 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/DualAudio/DualAudio.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/DualAudio.Tests/DualAudio.Tests.csproj" />
+  </Folder>
+</Solution>

@@ -1,0 +1,26 @@
+# .NET build artifacts
+bin/
+obj/
+publish/
+artifacts/
+*.user
+*.suo
+*.cache
+*.log
+
+# IDE / editors
+.vs/
+.vscode/
+.idea/
+*.DotSettings.user
+
+# Test & coverage outputs
+TestResults/
+coverage/
+
+# Headless screenshots / temporary videos
+*.png
+*.mp4
+cmds.txt
+out.log
+headless.txt
