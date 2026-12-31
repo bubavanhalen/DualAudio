@@ -1,11 +1,16 @@
-name: Build, Test, Perf & Publish (.NET 11 Win / Linux / macOS Native AOT)
+name: DualAudio C# Native AOT CI (Windows / Linux / macOS)
 
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
     branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ci-csharp-aot-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
@@ -16,19 +21,26 @@ env:
 
 jobs:
   build-test-publish:
+    name: Native AOT (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: windows-latest
+          - label: Windows x64
+            os: windows-latest
             rid: win-x64
             ext: .exe
-          - os: ubuntu-latest
+            isa_flag: -p:IlcInstructionSet=avx
+          - label: Linux x64
+            os: ubuntu-latest
             rid: linux-x64
             ext: ""
-          - os: macos-latest
+            isa_flag: -p:IlcInstructionSet=avx
+          - label: macOS arm64
+            os: macos-latest
             rid: osx-arm64
             ext: ""
+            isa_flag: ""
     runs-on: ${{ matrix.os }}
     timeout-minutes: 25
     defaults:
@@ -36,9 +48,11 @@ jobs:
         shell: bash
 
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v7
 
-      - uses: actions/setup-dotnet@v6
+      - name: Setup .NET 11 SDK
+        uses: actions/setup-dotnet@v6
         with:
           dotnet-version: 11.0.x
 
@@ -49,23 +63,55 @@ jobs:
           sudo apt-get install -yq clang zlib1g-dev mesa-vulkan-drivers libfontconfig1 fonts-noto-core
           echo "VK_DRIVER_FILES=$(ls /usr/share/vulkan/icd.d/lvp_icd*.json)" >> "$GITHUB_ENV"
 
-      - name: Build solution (.NET 11, zero warnings)
+      - name: Build C# solution (.NET 11, zero warnings)
         run: dotnet build DualAudio.slnx -c Release
 
-      - name: Run unit and headless UI tests (xUnit v3)
+      - name: Run C# unit, realtime IL-audit & headless UI tests (xUnit v3)
         run: dotnet run --project tests/DualAudio.Tests/DualAudio.Tests.csproj -c Release --no-build
 
-      - name: Publish single-file Native AOT app (${{ matrix.rid }})
+      - name: Publish true single-file Native AOT app (${{ matrix.rid }})
         run: |
-          dotnet publish src/DualAudio/DualAudio.csproj -c Release -r ${{ matrix.rid }} -o publish/${{ matrix.rid }}
+          dotnet publish src/DualAudio/DualAudio.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            -p:PublishAot=true \
+            ${{ matrix.isa_flag }} \
+            -o publish/${{ matrix.rid }}
           ls -lh publish/${{ matrix.rid }}
 
-      - name: Publish and run Native AOT DSP perf & allocation benchmarks (${{ matrix.rid }})
+      - name: Verify genuine Native AOT output (no CoreCLR DLL/runtimeconfig sidecars)
         run: |
-          dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj -c Release -r ${{ matrix.rid }} -o publish/perf-${{ matrix.rid }}
-          ./publish/perf-${{ matrix.rid }}/DualAudio.Benchmarks${{ matrix.ext }} | tee perf-${{ matrix.rid }}.txt
+          bin="publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }}"
+          test -f "$bin"
+          if find "publish/${{ matrix.rid }}" -maxdepth 1 \( -name "*.dll" -o -name "*.runtimeconfig.json" -o -name "*.deps.json" \) | grep -q .; then
+            echo "ERROR: Found managed/CoreCLR sidecar files in Native AOT output!"
+            ls -la "publish/${{ matrix.rid }}"
+            exit 1
+          fi
+          size_bytes=$(wc -c < "$bin")
+          size_mb=$(awk -v b="$size_bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+          echo "Verified true Native AOT binary: $bin (${size_mb} MB / ${size_bytes} bytes)"
+          cp "$bin" "publish/${{ matrix.rid }}/DualAudio-${{ matrix.rid }}${{ matrix.ext }}"
+          {
+            echo "### ${{ matrix.label }} (\`${{ matrix.rid }}\`)"
+            echo "- **Native AOT GUI binary:** \`DualAudio-${{ matrix.rid }}${{ matrix.ext }}\` — **${size_mb} MB** (${size_bytes} bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Run CushtyUI headless & allocation verification on Native AOT executable
+      - name: Publish and run Native AOT DSP benchmarks (${{ matrix.rid }})
+        run: |
+          dotnet publish perf/DualAudio.Benchmarks/DualAudio.Benchmarks.csproj \
+            -c Release \
+            -r ${{ matrix.rid }} \
+            -p:PublishAot=true \
+            ${{ matrix.isa_flag }} \
+            -o publish/perf-${{ matrix.rid }}
+          bench_bin="publish/perf-${{ matrix.rid }}/DualAudio.Benchmarks${{ matrix.ext }}"
+          bench_bytes=$(wc -c < "$bench_bin")
+          bench_mb=$(awk -v b="$bench_bytes" 'BEGIN { printf "%.2f", b / 1048576 }')
+          echo "- **Native AOT DSP bench binary:** **${bench_mb} MB** (${bench_bytes} bytes)" >> "$GITHUB_STEP_SUMMARY"
+          "$bench_bin" | tee perf-${{ matrix.rid }}.txt
+
+      - name: Run CushtyUI headless & 0-alloc verification on Native AOT binary
         run: |
           ./publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }} --headless -c 'check; sweep; click "Start Routing" button; check; click "Mute Output A" switch; check; click "Mute Output A" switch; click "Output A Volume" slider; key right; key left; click "Output A Sync Delay" slider; key right; key left; click "Stop Routing" button; check; alloc click "Start Routing" button; alloc click "Mute Output A" switch; alloc click "Mute Output A" switch; alloc click "Output A Volume" slider; alloc key right; alloc key left; alloc click "Output A Sync Delay" slider; alloc key right; alloc key left; alloc click "Stop Routing" button; shot dualaudio-${{ matrix.rid }}.png' | tee headless-${{ matrix.rid }}.txt
           if grep -E "problem\(s\)|error:" headless-${{ matrix.rid }}.txt || ! grep -q "no problems" headless-${{ matrix.rid }}.txt; then
@@ -73,14 +119,44 @@ jobs:
             exit 1
           fi
 
-      - name: Upload Native AOT executable, perf report, and verification artifacts
+      - name: Upload Native AOT artifacts (${{ matrix.rid }})
         uses: actions/upload-artifact@v7
         if: always()
         with:
           name: DualAudio-net11-${{ matrix.rid }}-aot
           path: |
             publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }}
+            publish/${{ matrix.rid }}/DualAudio-${{ matrix.rid }}${{ matrix.ext }}
             perf-${{ matrix.rid }}.txt
             dualaudio-${{ matrix.rid }}.png
             headless-${{ matrix.rid }}.txt
           if-no-files-found: ignore
+
+  release:
+    name: Publish GitHub Release (Native AOT binaries)
+    needs: build-test-publish
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all Native AOT artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: release-artifacts
+
+      - name: Collect platform binaries
+        run: |
+          mkdir -p dist
+          cp release-artifacts/DualAudio-net11-win-x64-aot/DualAudio-win-x64.exe dist/
+          cp release-artifacts/DualAudio-net11-linux-x64-aot/DualAudio-linux-x64 dist/
+          cp release-artifacts/DualAudio-net11-osx-arm64-aot/DualAudio-osx-arm64 dist/
+          ls -lh dist/
+
+      - name: Create GitHub Release with Native AOT assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" dist/* \
+            --title "DualAudio ${GITHUB_REF_NAME} (.NET 11 Native AOT)" \
+            --generate-notes

@@ -18,6 +18,26 @@
     <ApplicationIcon>Assets/DualAudio.ico</ApplicationIcon>
   </PropertyGroup>
 
+  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <InvariantGlobalization>true</InvariantGlobalization>
+    <IlcFoldIdenticalMethodBodies>true</IlcFoldIdenticalMethodBodies>
+    <IlcTrimMetadata>true</IlcTrimMetadata>
+    <IlcGenerateCompleteTypeMetadata>false</IlcGenerateCompleteTypeMetadata>
+    <EventSourceSupport>false</EventSourceSupport>
+    <MetadataUpdaterSupport>false</MetadataUpdaterSupport>
+    <DebuggerSupport>false</DebuggerSupport>
+    <EnableUnsafeBinaryFormatterSerialization>false</EnableUnsafeBinaryFormatterSerialization>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <IlcLinkServerGC>false</IlcLinkServerGC>
+    <StackTraceSupport>true</StackTraceSupport>
+    <UseSystemResourceKeys>true</UseSystemResourceKeys>
+    <StripSymbols>true</StripSymbols>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\DualAudio.Core\DualAudio.Core.csproj" />
+  </ItemGroup>
+
   <ItemGroup>
     <PackageReference Include="CushtyUI" Version="0.2.3" />
     <PackageReference Include="NAudio.Wasapi" Version="3.5.0-preview.1" />

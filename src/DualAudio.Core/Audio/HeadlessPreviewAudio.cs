@@ -1,8 +1,10 @@
+using System.Runtime.CompilerServices;
+
 namespace DualAudio.Audio;
 
 /// <summary>
 /// Simulated audio device service used only in headless UI verification mode (--headless)
-/// or on non-Windows hosts where WASAPI endpoints are unavailable.
+/// or on hosts where native endpoints are unavailable.
 /// </summary>
 public sealed class HeadlessDeviceService : IAudioDeviceService
 {
@@ -94,12 +96,12 @@ public sealed class HeadlessAudioRouter : IAudioRouter
         _rateB = _hasB ? FindRate(devices, outputB.DeviceId!, 48000) : 0;
         _cachedRunningText = FormatRunningRate(_rateSource);
 
-        LastGainA = outputA.Gain;
-        LastDelayMsA = outputA.DelayMs;
+        LastGainA = BufferedOutputPipeline.SanitizeGain(outputA.Gain);
+        LastDelayMsA = Math.Clamp(outputA.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
         _mutedA = outputA.IsMuted;
 
-        LastGainB = outputB.Gain;
-        LastDelayMsB = outputB.DelayMs;
+        LastGainB = BufferedOutputPipeline.SanitizeGain(outputB.Gain);
+        LastDelayMsB = Math.Clamp(outputB.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
         _mutedB = outputB.IsMuted;
 
         PublishRunning();
@@ -112,27 +114,33 @@ public sealed class HeadlessAudioRouter : IAudioRouter
         StatusChanged?.Invoke(_status);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void UpdateOutputA(float gain, int delayMs, bool isMuted)
     {
-        LastGainA = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+        LastGainA = BufferedOutputPipeline.SanitizeGain(gain);
         LastDelayMsA = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
-        bool muteChanged = _mutedA != isMuted;
-        _mutedA = isMuted;
-        if (muteChanged && _status.IsRunning)
+        if (_mutedA != isMuted)
         {
-            PublishRunning();
+            _mutedA = isMuted;
+            if (_status.IsRunning)
+            {
+                PublishRunning();
+            }
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void UpdateOutputB(float gain, int delayMs, bool isMuted)
     {
-        LastGainB = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+        LastGainB = BufferedOutputPipeline.SanitizeGain(gain);
         LastDelayMsB = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
-        bool muteChanged = _mutedB != isMuted;
-        _mutedB = isMuted;
-        if (muteChanged && _status.IsRunning)
+        if (_mutedB != isMuted)
         {
-            PublishRunning();
+            _mutedB = isMuted;
+            if (_status.IsRunning)
+            {
+                PublishRunning();
+            }
         }
     }
 

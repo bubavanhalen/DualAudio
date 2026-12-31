@@ -1,7 +1,7 @@
 namespace DualAudio.Audio;
 
 /// <summary>
-/// Decoupled contract for routing WASAPI loopback audio to two independent outputs.
+/// Decoupled contract for routing loopback audio to two independent outputs.
 /// </summary>
 public interface IAudioRouter : IDisposable
 {
@@ -22,7 +22,7 @@ public interface IAudioRouter : IDisposable
     bool Start(string sourceDeviceId, OutputChannelSettings outputA, OutputChannelSettings outputB);
 
     /// <summary>
-    /// Stops all capture and playback streams and releases active WASAPI resources.
+    /// Stops all capture and playback streams and releases active audio resources.
     /// </summary>
     void Stop();
 
@@ -37,7 +37,7 @@ public interface IAudioRouter : IDisposable
     void UpdateOutputB(float gain, int delayMs, bool isMuted);
 
     /// <summary>
-    /// Notifies the router that Windows audio endpoint states changed so disconnected outputs can recover.
+    /// Notifies the router that audio endpoint states changed so disconnected outputs can recover.
     /// </summary>
     void NotifyDevicesChanged();
 

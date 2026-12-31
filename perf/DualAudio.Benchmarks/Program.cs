@@ -1,9 +1,10 @@
 using System.Diagnostics;
+using System.Globalization;
 using System.Numerics;
 using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics.X86;
 using DualAudio.Audio;
-using NAudio.Wave;
 
 namespace DualAudio.Benchmarks;
 
@@ -13,15 +14,22 @@ internal static class Program
     private const int WarmupIterations = 2_000;
     private const int MeasuredIterations = 20_000;
 
+    // Reused across all 10 benchmarks to avoid 160 KB LOH allocation churn between measurements.
+    private static readonly long[] SampleTicks = new long[MeasuredIterations];
+
+    private static volatile float _floatSink;
+    private static volatile int _intSink;
+
     private static int Main()
     {
-        Console.WriteLine($"DualAudio Performance & Allocation Suite (.NET {Environment.Version})");
-        Console.WriteLine($"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})");
-        Console.WriteLine($"Runtime: {(RuntimeFeature.IsDynamicCodeCompiled ? "JIT" : "Native AOT")}");
-        Console.WriteLine($"SIMD Vector<float>.Count: {Vector<float>.Count} ({Vector<float>.Count * 32}-bit), HardwareAccelerated: {Vector.IsHardwareAccelerated}");
-        Console.WriteLine($"Workload: {MeasuredIterations:N0} x {AudioBlockDurationMs} ms audio blocks ({MeasuredIterations * AudioBlockDurationMs / 1000.0:0.0} s simulated audio per benchmark)");
+        CultureInfo inv = CultureInfo.InvariantCulture;
+        Console.WriteLine(string.Create(inv, $"DualAudio Performance & Allocation Suite (.NET {Environment.Version})"));
+        Console.WriteLine(string.Create(inv, $"OS: {RuntimeInformation.OSDescription} ({RuntimeInformation.ProcessArchitecture})"));
+        Console.WriteLine(string.Create(inv, $"Runtime: {(RuntimeFeature.IsDynamicCodeCompiled ? "JIT" : "Native AOT")}"));
+        Console.WriteLine(string.Create(inv, $"SIMD Vector<float>.Count: {Vector<float>.Count} ({Vector<float>.Count * 32}-bit), HardwareAccelerated: {Vector.IsHardwareAccelerated}, ISA: AVX2={Avx2.IsSupported} FMA={Fma.IsSupported} SSE41={Sse41.IsSupported}"));
+        Console.WriteLine(string.Create(inv, $"Workload: {MeasuredIterations:N0} x {AudioBlockDurationMs} ms audio blocks ({MeasuredIterations * AudioBlockDurationMs / 1000.0:0.0} s simulated audio per benchmark)"));
         Console.WriteLine();
-        Console.WriteLine($"| {"Benchmark",-56} | {"Mean (ns)",10} | {"p99 (ns)",10} | {"CPU %",7} | {"Realtime",10} | {"Alloc",7} | {"GC 0/1/2",8} |");
+        Console.WriteLine(string.Create(inv, $"| {"Benchmark",-56} | {"Mean (ns)",10} | {"p99 (ns)",10} | {"CPU %",7} | {"Realtime",10} | {"Alloc",7} | {"GC 0/1/2",8} |"));
         Console.WriteLine($"|{new string('-', 58)}|{new string('-', 12)}|{new string('-', 12)}|{new string('-', 9)}|{new string('-', 12)}|{new string('-', 9)}|{new string('-', 10)}|");
 
         bool anyAllocationDetected = false;
@@ -44,25 +52,35 @@ internal static class Program
             return 1;
         }
 
+        if (float.IsNaN(_floatSink) && _intSink == int.MinValue)
+        {
+            Console.WriteLine();
+        }
+
         Console.WriteLine("PASSED: All real-time audio & live-control hot paths achieved 0 B allocated and 0 GC collections.");
         return 0;
     }
 
     private static bool BenchFloat32Decode()
     {
-        WaveFormat fmt = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        AudioDecoderPlan plan = AudioSampleFormat.CreateIeeeFloat32(48000, 2).CreateDecoderPlan();
         float[] srcFloats = CreateSine(480, 2, 48000);
         byte[] srcBytes = MemoryMarshal.AsBytes(srcFloats.AsSpan()).ToArray();
         float[] dst = new float[480 * 2];
 
         return RunBenchmark(
             "AudioFormatNormalizer.ConvertToFloat32 (Float32 48k 2ch)",
-            () => AudioFormatNormalizer.ConvertToFloat32(srcBytes, fmt, dst));
+            () =>
+            {
+                int frames = AudioFormatNormalizer.ConvertToFloat32(srcBytes, in plan, dst);
+                _floatSink = dst[0] + dst[^1];
+                _intSink = frames;
+            });
     }
 
     private static bool BenchPcm16SimdDecode()
     {
-        var fmt = new WaveFormat(48000, 16, 2);
+        AudioDecoderPlan plan = AudioSampleFormat.CreatePcm(48000, 16, 2).CreateDecoderPlan();
         short[] pcm = new short[480 * 2];
         for (int i = 0; i < pcm.Length; i++)
         {
@@ -74,12 +92,17 @@ internal static class Program
 
         return RunBenchmark(
             "AudioFormatNormalizer.ConvertToFloat32 (PCM16 SIMD)",
-            () => AudioFormatNormalizer.ConvertToFloat32(srcBytes, fmt, dst));
+            () =>
+            {
+                int frames = AudioFormatNormalizer.ConvertToFloat32(srcBytes, in plan, dst);
+                _floatSink = dst[0] + dst[^1];
+                _intSink = frames;
+            });
     }
 
     private static bool BenchPcm32SimdDecode()
     {
-        var fmt = new WaveFormat(48000, 32, 2);
+        AudioDecoderPlan plan = AudioSampleFormat.CreatePcm(48000, 32, 2).CreateDecoderPlan();
         int[] pcm = new int[480 * 2];
         for (int i = 0; i < pcm.Length; i++)
         {
@@ -91,7 +114,12 @@ internal static class Program
 
         return RunBenchmark(
             "AudioFormatNormalizer.ConvertToFloat32 (PCM32 SIMD)",
-            () => AudioFormatNormalizer.ConvertToFloat32(srcBytes, fmt, dst));
+            () =>
+            {
+                int frames = AudioFormatNormalizer.ConvertToFloat32(srcBytes, in plan, dst);
+                _floatSink = dst[0] + dst[^1];
+                _intSink = frames;
+            });
     }
 
     private static bool BenchSurround51ToStereo()
@@ -101,7 +129,11 @@ internal static class Program
 
         return RunBenchmark(
             "AudioFormatNormalizer.RemapChannels (5.1 -> Stereo)",
-            () => AudioFormatNormalizer.RemapChannels(src, 6, dst, 2, 480));
+            () =>
+            {
+                AudioFormatNormalizer.RemapChannels(src, 6, dst, 2, 480);
+                _floatSink = dst[0] + dst[^1];
+            });
     }
 
     private static bool BenchDelayRingBuffer()
@@ -116,6 +148,7 @@ internal static class Program
             {
                 ring.WriteFrames(src);
                 ring.ReadFrames(dst);
+                _floatSink = dst[0] + dst[^1];
             });
     }
 
@@ -137,7 +170,8 @@ internal static class Program
             () =>
             {
                 pipeline.WriteSourceSamples(src, 480);
-                pipeline.Read(dst);
+                int read = pipeline.Read(dst);
+                _intSink = read ^ dst[0] ^ dst[^1];
             });
     }
 
@@ -159,7 +193,8 @@ internal static class Program
             () =>
             {
                 pipeline.WriteSourceSamples(src, 480);
-                pipeline.Read(dst);
+                int read = pipeline.Read(dst);
+                _intSink = read ^ dst[0] ^ dst[^1];
             });
     }
 
@@ -181,14 +216,15 @@ internal static class Program
             () =>
             {
                 pipeline.WriteSourceSamples(src, 480);
-                pipeline.Read(dst);
+                int read = pipeline.Read(dst);
+                _intSink = read ^ dst[0] ^ dst[^1];
             });
     }
 
     private static bool BenchFullDualBluetoothFanOut()
     {
         // End-to-end simulation: 48 kHz loopback capture -> AirPods (44.1 kHz, 0 ms) + Pixel Buds (48 kHz, 85 ms).
-        WaveFormat sourceFormat = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        AudioDecoderPlan sourcePlan = AudioSampleFormat.CreateIeeeFloat32(48000, 2).CreateDecoderPlan();
         float[] rawFloats = CreateSine(480, 2, 48000);
         byte[] captureBytes = MemoryMarshal.AsBytes(rawFloats.AsSpan()).ToArray();
         float[] captureScratch = new float[480 * 2];
@@ -203,12 +239,13 @@ internal static class Program
             "Full Dual BT Fan-Out (48k -> AirPods 44.1k + Buds 48k)",
             () =>
             {
-                int frames = AudioFormatNormalizer.ConvertToFloat32(captureBytes, sourceFormat, captureScratch);
+                int frames = AudioFormatNormalizer.ConvertToFloat32(captureBytes, in sourcePlan, captureScratch);
                 ReadOnlySpan<float> ready = captureScratch.AsSpan(0, frames * 2);
                 airPods.WriteSourceSamples(ready, frames);
                 pixelBuds.WriteSourceSamples(ready, frames);
-                airPods.Read(airPodsRender);
-                pixelBuds.Read(pixelBudsRender);
+                int r1 = airPods.Read(airPodsRender);
+                int r2 = pixelBuds.Read(pixelBudsRender);
+                _intSink = r1 ^ r2 ^ airPodsRender[0] ^ pixelBudsRender[^1];
             });
     }
 
@@ -229,6 +266,7 @@ internal static class Program
                 step = (step + 1) & 255;
                 router.UpdateOutputA(0.5f + (step / 256.0f), step, false);
                 router.UpdateOutputB(1.0f, 255 - step, false);
+                _intSink = router.LastDelayMsA ^ router.LastDelayMsB;
             });
     }
 
@@ -243,21 +281,24 @@ internal static class Program
         GC.WaitForPendingFinalizers();
         GC.Collect(2, GCCollectionMode.Forced, blocking: true, compacting: true);
 
-        long[] sampleTicks = new long[MeasuredIterations];
+        long[] sampleTicks = SampleTicks;
         int gen0Before = GC.CollectionCount(0);
         int gen1Before = GC.CollectionCount(1);
         int gen2Before = GC.CollectionCount(2);
         long allocBefore = GC.GetAllocatedBytesForCurrentThread();
 
-        long totalStart = Stopwatch.GetTimestamp();
+        // Compute mean from the exact same inner per-iteration sampleTicks distribution as p99
+        // so outer-loop timestamp/store overhead never inflates mean above p99.
+        long totalSampleTicks = 0;
         for (int i = 0; i < MeasuredIterations; i++)
         {
             long t0 = Stopwatch.GetTimestamp();
             action();
-            sampleTicks[i] = Stopwatch.GetTimestamp() - t0;
+            long dt = Stopwatch.GetTimestamp() - t0;
+            sampleTicks[i] = dt;
+            totalSampleTicks += dt;
         }
 
-        long totalElapsedTicks = Stopwatch.GetTimestamp() - totalStart;
         long allocDelta = GC.GetAllocatedBytesForCurrentThread() - allocBefore;
         int gen0 = GC.CollectionCount(0) - gen0Before;
         int gen1 = GC.CollectionCount(1) - gen1Before;
@@ -265,15 +306,16 @@ internal static class Program
 
         Array.Sort(sampleTicks);
         double nsPerTick = 1_000_000_000.0 / Stopwatch.Frequency;
-        double meanNs = (totalElapsedTicks * nsPerTick) / MeasuredIterations;
+        double meanNs = (totalSampleTicks * nsPerTick) / MeasuredIterations;
         double p99Ns = sampleTicks[(int)(MeasuredIterations * 0.99)] * nsPerTick;
 
         double budgetNs = AudioBlockDurationMs * 1_000_000.0; // 10,000,000 ns for a 10 ms audio block
         double cpuPercent = (meanNs / budgetNs) * 100.0;
         double realtimeFactor = budgetNs / Math.Max(1.0, meanNs);
 
-        Console.WriteLine(
-            $"| {name,-56} | {meanNs,10:N0} | {p99Ns,10:N0} | {cpuPercent,6:0.00}% | {realtimeFactor,9:N0}x | {allocDelta,5} B | {gen0}/{gen1}/{gen2,4} |");
+        Console.WriteLine(string.Create(
+            CultureInfo.InvariantCulture,
+            $"| {name,-56} | {meanNs,10:N1} | {p99Ns,10:N1} | {cpuPercent,6:0.00}% | {realtimeFactor,9:N0}x | {allocDelta,5} B | {gen0}/{gen1}/{gen2,4} |"));
 
         return allocDelta > 0 || gen0 > 0 || gen1 > 0 || gen2 > 0;
     }

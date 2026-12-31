@@ -181,16 +181,19 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
                 goto Publish;
             }
 
+            // Publish running state BEFORE AudioQueueStart so early OnAudioQueueInput callbacks
+            // always process audio and re-enqueue their AudioQueueBuffer* instead of stranding it.
+            Volatile.Write(ref _isRunning, true);
             int startStatus = CoreAudioNative.AudioQueueStart(inputQueue, 0);
             if (startStatus != 0)
             {
+                Volatile.Write(ref _isRunning, false);
                 StopCoreLocked();
                 snapshot = BuildErrorSnapshot($"Failed to start CoreAudio loopback capture (OSStatus {startStatus}).");
                 _status = snapshot;
                 goto Publish;
             }
 
-            _isRunning = true;
             snapshot = BuildRunningSnapshotLocked(initWarning);
             _status = snapshot;
         }
@@ -616,6 +619,8 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
         public OutputPipelineState State { get; set; } = OutputPipelineState.Idle;
         public string? LastError { get; set; }
 
+        private readonly Lock _settingsSync = new();
+
         public BufferedOutputPipeline? LivePipeline;
 
         public bool NeedsReconnect =>
@@ -625,31 +630,37 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
 
         public void Configure(OutputChannelSettings settings)
         {
-            DeviceId = settings.DeviceId;
-            Volatile.Write(ref _gain, Math.Clamp(settings.Gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain));
-            Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
-            Volatile.Write(ref _isMuted, settings.IsMuted);
-            LastError = null;
+            lock (_settingsSync)
+            {
+                DeviceId = settings.DeviceId;
+                Volatile.Write(ref _gain, BufferedOutputPipeline.SanitizeGain(settings.Gain));
+                Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
+                Volatile.Write(ref _isMuted, settings.IsMuted);
+                LastError = null;
+            }
         }
 
         public bool UpdateSettingsLockFree(float gain, int delayMs, bool isMuted)
         {
-            float clampedGain = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+            float clampedGain = BufferedOutputPipeline.SanitizeGain(gain);
             int clampedDelay = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
 
-            Volatile.Write(ref _gain, clampedGain);
-            Volatile.Write(ref _delayMs, clampedDelay);
-            bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
-
-            BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
-            if (pipeline != null)
+            lock (_settingsSync)
             {
-                pipeline.Gain = clampedGain;
-                pipeline.DelayMs = clampedDelay;
-                pipeline.IsMuted = isMuted;
-            }
+                Volatile.Write(ref _gain, clampedGain);
+                Volatile.Write(ref _delayMs, clampedDelay);
+                bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
 
-            return previousMute != isMuted;
+                BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
+                if (pipeline != null)
+                {
+                    pipeline.Gain = clampedGain;
+                    pipeline.DelayMs = clampedDelay;
+                    pipeline.IsMuted = isMuted;
+                }
+
+                return previousMute != isMuted;
+            }
         }
 
         public void SetActive(nint queue, GCHandle handle, BufferedOutputPipeline pipeline, int rate)
@@ -660,7 +671,14 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
             SampleRate = rate;
             LastError = null;
             State = OutputPipelineState.Active;
-            Volatile.Write(ref LivePipeline, pipeline);
+
+            lock (_settingsSync)
+            {
+                pipeline.Gain = Gain;
+                pipeline.DelayMs = DelayMs;
+                pipeline.IsMuted = IsMuted;
+                Interlocked.Exchange(ref LivePipeline, pipeline);
+            }
         }
 
         public void StopAndDisposeActive()
@@ -673,7 +691,11 @@ public sealed unsafe class MacOsAudioRouter : IAudioRouter
                 CoreAudioNative.AudioQueueDispose(queue, 1);
             }
 
-            BufferedOutputPipeline? pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            BufferedOutputPipeline? pipeline;
+            lock (_settingsSync)
+            {
+                pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            }
             pipeline?.Dispose();
 
             if (_handle.IsAllocated)

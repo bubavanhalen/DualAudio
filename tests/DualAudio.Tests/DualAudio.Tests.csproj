@@ -18,6 +18,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\DualAudio.Core\DualAudio.Core.csproj" />
     <ProjectReference Include="..\..\src\DualAudio\DualAudio.csproj" />
   </ItemGroup>
 </Project>

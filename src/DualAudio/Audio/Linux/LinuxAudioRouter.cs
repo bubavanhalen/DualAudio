@@ -21,7 +21,9 @@ public sealed class LinuxAudioRouter : IAudioRouter
 
     private CancellationTokenSource? _sessionCts;
     private Thread? _captureThread;
-    private nint _captureHandle;
+    private bool _captureThreadStarted;
+    private PulseStreamLease? _captureLease;
+    private LinuxSessionTargets? _sessionTargets;
     private int _sourceRate;
     private int _sourceChannels;
 
@@ -112,7 +114,7 @@ public sealed class LinuxAudioRouter : IAudioRouter
                 ? sourceDeviceId
                 : $"{sourceDeviceId}.monitor";
 
-            _captureHandle = PulseSimpleNative.OpenStream(
+            nint captureHandle = PulseSimpleNative.OpenStream(
                 "DualAudio",
                 PulseSimpleNative.PaStreamRecord,
                 monitorSource,
@@ -122,7 +124,7 @@ public sealed class LinuxAudioRouter : IAudioRouter
                 StreamLatencyMs,
                 out string? captureError);
 
-            if (_captureHandle == 0)
+            if (captureHandle == 0)
             {
                 StopCoreLocked();
                 snapshot = BuildErrorSnapshot($"Could not open loopback monitor '{monitorSource}': {captureError}");
@@ -130,32 +132,53 @@ public sealed class LinuxAudioRouter : IAudioRouter
                 goto Publish;
             }
 
-            _sessionCts = new CancellationTokenSource();
-            CancellationToken token = _sessionCts.Token;
-
-            _slotA.Configure(outputA);
-            _slotB.Configure(outputB);
-
+            var captureLease = new PulseStreamLease(captureHandle, pipeline: null, cts: null);
+            _captureLease = captureLease;
             string? initWarning = null;
-            TryStartSlotLocked(_slotA, devices, session, token, ref initWarning);
-            TryStartSlotLocked(_slotB, devices, session, token, ref initWarning);
 
-            if (_slotA.LivePipeline == null && _slotB.LivePipeline == null)
+            try
+            {
+                var sessionCts = new CancellationTokenSource();
+                captureLease.AttachManagedResources(pipeline: null, sessionCts);
+                _sessionCts = sessionCts;
+                CancellationToken token = sessionCts.Token;
+
+                var targets = new LinuxSessionTargets();
+                _sessionTargets = targets;
+
+                _slotA.Configure(outputA);
+                _slotB.Configure(outputB);
+
+                TryStartSlotLocked(_slotA, isSlotA: true, targets, devices, session, token, ref initWarning);
+                TryStartSlotLocked(_slotB, isSlotA: false, targets, devices, session, token, ref initWarning);
+
+                if (_slotA.LivePipeline == null && _slotB.LivePipeline == null)
+                {
+                    StopCoreLocked();
+                    snapshot = BuildErrorSnapshot(initWarning ?? "Failed to open Linux output audio sinks.");
+                    _status = snapshot;
+                    goto Publish;
+                }
+
+                _isRunning = true;
+                var captureThread = new Thread(() => RunCaptureLoop(session, captureLease, captureHandle, targets, _sourceRate, _sourceChannels, token))
+                {
+                    IsBackground = true,
+                    Priority = ThreadPriority.AboveNormal,
+                    Name = "DualAudio Linux Capture",
+                };
+                _captureThread = captureThread;
+                _captureThreadStarted = false;
+                captureThread.Start();
+                _captureThreadStarted = true;
+            }
+            catch (Exception ex)
             {
                 StopCoreLocked();
-                snapshot = BuildErrorSnapshot(initWarning ?? "Failed to open Linux output audio sinks.");
+                snapshot = BuildErrorSnapshot($"Failed to start Linux audio routing: {ex.Message}");
                 _status = snapshot;
                 goto Publish;
             }
-
-            _isRunning = true;
-            _captureThread = new Thread(() => RunCaptureLoop(session, _captureHandle, _sourceRate, _sourceChannels, token))
-            {
-                IsBackground = true,
-                Priority = ThreadPriority.AboveNormal,
-                Name = "DualAudio Linux Capture",
-            };
-            _captureThread.Start();
 
             snapshot = BuildRunningSnapshotLocked(initWarning);
             _status = snapshot;
@@ -202,16 +225,22 @@ public sealed class LinuxAudioRouter : IAudioRouter
                 return;
             }
 
+            LinuxSessionTargets? targets = _sessionTargets;
+            if (targets == null)
+            {
+                return;
+            }
+
             IReadOnlyList<AudioDeviceInfo> devices = _deviceService.GetActiveRenderDevices();
             string? warning = null;
             bool recovered = false;
 
-            if (_slotA.NeedsReconnect && TryStartSlotLocked(_slotA, devices, _sessionId, _sessionCts.Token, ref warning))
+            if (_slotA.NeedsReconnect && TryStartSlotLocked(_slotA, isSlotA: true, targets, devices, _sessionId, _sessionCts.Token, ref warning))
             {
                 recovered = true;
             }
 
-            if (_slotB.NeedsReconnect && TryStartSlotLocked(_slotB, devices, _sessionId, _sessionCts.Token, ref warning))
+            if (_slotB.NeedsReconnect && TryStartSlotLocked(_slotB, isSlotA: false, targets, devices, _sessionId, _sessionCts.Token, ref warning))
             {
                 recovered = true;
             }
@@ -272,66 +301,102 @@ public sealed class LinuxAudioRouter : IAudioRouter
         }
     }
 
-    private void RunCaptureLoop(long session, nint captureHandle, int rate, int channels, CancellationToken token)
+    private void RunCaptureLoop(
+        long session,
+        PulseStreamLease lease,
+        nint captureHandle,
+        LinuxSessionTargets targets,
+        int rate,
+        int channels,
+        CancellationToken token)
     {
-        int framesPerBlock = Math.Max(64, rate * CaptureBlockMs / 1000);
-        byte[] rawBuffer = new byte[framesPerBlock * channels * sizeof(float)];
-
-        while (!token.IsCancellationRequested)
+        try
         {
-            if (!PulseSimpleNative.Read(captureHandle, rawBuffer, out int err))
+            int framesPerBlock = Math.Max(64, rate * CaptureBlockMs / 1000);
+            byte[] rawBuffer = new byte[framesPerBlock * channels * sizeof(float)];
+
+            while (!token.IsCancellationRequested)
             {
-                if (!token.IsCancellationRequested)
+                if (!PulseSimpleNative.Read(captureHandle, rawBuffer, out int err))
                 {
-                    string message = $"Source monitor disconnected: {PulseSimpleNative.GetErrorString(err)}";
-                    _ = Task.Run(() => HandleCaptureFault(session, message));
+                    if (!token.IsCancellationRequested)
+                    {
+                        string message = $"Source monitor disconnected: {PulseSimpleNative.GetErrorString(err)}";
+                        _ = Task.Run(() => HandleCaptureFault(session, message));
+                    }
+
+                    break;
                 }
 
-                break;
-            }
+                // Re-check cancellation immediately after blocking native Read returns so a
+                // timed-out worker from a stopped session can never touch a replacement session.
+                if (token.IsCancellationRequested)
+                {
+                    break;
+                }
 
-            ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(rawBuffer);
-            Volatile.Write(ref _sourcePeak, BufferedOutputPipeline.ComputePeakNormalized(samples));
-            BufferedOutputPipeline? pipeA = Volatile.Read(ref _slotA.LivePipeline);
-            BufferedOutputPipeline? pipeB = Volatile.Read(ref _slotB.LivePipeline);
-            pipeA?.WriteSourceSamples(samples, framesPerBlock);
-            pipeB?.WriteSourceSamples(samples, framesPerBlock);
+                BufferedOutputPipeline? pipeA = Volatile.Read(ref targets.PipelineA);
+                BufferedOutputPipeline? pipeB = Volatile.Read(ref targets.PipelineB);
+                if (pipeA == null && pipeB == null)
+                {
+                    continue;
+                }
+
+                ReadOnlySpan<float> samples = MemoryMarshal.Cast<byte, float>(rawBuffer);
+                Volatile.Write(ref _sourcePeak, BufferedOutputPipeline.ComputePeakNormalized(samples));
+                pipeA?.WriteSourceSamples(samples, framesPerBlock);
+                pipeB?.WriteSourceSamples(samples, framesPerBlock);
+            }
+        }
+        finally
+        {
+            lease.OnWorkerExited();
         }
     }
 
     private void RunOutputLoop(
         long session,
         LinuxOutputSlot slot,
+        PulseStreamLease lease,
         nint playHandle,
         BufferedOutputPipeline pipeline,
         CancellationToken token)
     {
-        int framesPerBlock = Math.Max(64, pipeline.OutputSampleRate * PlaybackBlockMs / 1000);
-        byte[] renderBuffer = new byte[framesPerBlock * pipeline.OutputChannels * sizeof(float)];
-
-        while (!token.IsCancellationRequested)
+        try
         {
-            int bytesRead = pipeline.Read(renderBuffer);
-            if (bytesRead <= 0)
-            {
-                continue;
-            }
+            int framesPerBlock = Math.Max(64, pipeline.OutputSampleRate * PlaybackBlockMs / 1000);
+            byte[] renderBuffer = new byte[framesPerBlock * pipeline.OutputChannels * sizeof(float)];
 
-            if (!PulseSimpleNative.Write(playHandle, renderBuffer.AsSpan(0, bytesRead), out int err))
+            while (!token.IsCancellationRequested)
             {
-                if (!token.IsCancellationRequested)
+                int bytesRead = pipeline.Read(renderBuffer);
+                if (bytesRead <= 0)
                 {
-                    string message = $"{slot.Name} disconnected: {PulseSimpleNative.GetErrorString(err)}";
-                    _ = Task.Run(() => HandleOutputFault(session, slot, message));
+                    continue;
                 }
 
-                break;
+                if (!PulseSimpleNative.Write(playHandle, renderBuffer.AsSpan(0, bytesRead), out int err))
+                {
+                    if (!token.IsCancellationRequested)
+                    {
+                        string message = $"{slot.Name} disconnected: {PulseSimpleNative.GetErrorString(err)}";
+                        _ = Task.Run(() => HandleOutputFault(session, slot, message));
+                    }
+
+                    break;
+                }
             }
+        }
+        finally
+        {
+            lease.OnWorkerExited();
         }
     }
 
     private bool TryStartSlotLocked(
         LinuxOutputSlot slot,
+        bool isSlotA,
+        LinuxSessionTargets targets,
         IReadOnlyList<AudioDeviceInfo> devices,
         long session,
         CancellationToken sessionToken,
@@ -339,11 +404,13 @@ public sealed class LinuxAudioRouter : IAudioRouter
     {
         if (string.IsNullOrWhiteSpace(slot.DeviceId))
         {
+            targets.Set(isSlotA, null);
             slot.State = OutputPipelineState.Disabled;
             slot.SampleRate = 0;
             return false;
         }
 
+        targets.Set(isSlotA, null);
         slot.StopAndDisposeActive();
 
         AudioDeviceInfo devInfo = FindDevice(devices, slot.DeviceId, 48000, 2);
@@ -368,26 +435,54 @@ public sealed class LinuxAudioRouter : IAudioRouter
             return false;
         }
 
-        var pipeline = new BufferedOutputPipeline(
-            sourceSampleRate: _sourceRate,
-            sourceChannels: _sourceChannels,
-            outputSampleRate: targetRate,
-            outputChannels: targetChannels,
-            initialGain: slot.Gain,
-            initialDelayMs: slot.DelayMs,
-            isMuted: slot.IsMuted);
-
-        var slotCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
-        var playThread = new Thread(() => RunOutputLoop(session, slot, handle, pipeline, slotCts.Token))
+        var slotLease = new PulseStreamLease(handle, pipeline: null, cts: null);
+        try
         {
-            IsBackground = true,
-            Priority = ThreadPriority.AboveNormal,
-            Name = $"DualAudio Linux {slot.Name}",
-        };
+            var pipeline = new BufferedOutputPipeline(
+                sourceSampleRate: _sourceRate,
+                sourceChannels: _sourceChannels,
+                outputSampleRate: targetRate,
+                outputChannels: targetChannels,
+                initialGain: slot.Gain,
+                initialDelayMs: slot.DelayMs,
+                isMuted: slot.IsMuted);
 
-        slot.SetActive(handle, pipeline, slotCts, playThread, targetRate);
-        playThread.Start();
-        return true;
+            CancellationTokenSource slotCts;
+            try
+            {
+                slotCts = CancellationTokenSource.CreateLinkedTokenSource(sessionToken);
+            }
+            catch
+            {
+                pipeline.Dispose();
+                throw;
+            }
+
+            slotLease.AttachManagedResources(pipeline, slotCts);
+
+            var playThread = new Thread(() => RunOutputLoop(session, slot, slotLease, handle, pipeline, slotCts.Token))
+            {
+                IsBackground = true,
+                Priority = ThreadPriority.AboveNormal,
+                Name = $"DualAudio Linux {slot.Name}",
+            };
+
+            slot.SetActive(slotLease, pipeline, slotCts, playThread, threadStarted: false, targetRate);
+            playThread.Start();
+            slot.MarkThreadStarted();
+            targets.Set(isSlotA, pipeline);
+            return true;
+        }
+        catch (Exception ex)
+        {
+            targets.Set(isSlotA, null);
+            slot.StopAndDisposeActive();
+            slotLease.OnCallerStop(workerJoined: true);
+            slot.State = OutputPipelineState.Disconnected;
+            slot.LastError = $"{slot.Name} unavailable: {ex.Message}";
+            warning = warning == null ? slot.LastError : $"{warning} | {slot.LastError}";
+            return false;
+        }
     }
 
     private void HandleCaptureFault(long session, string message)
@@ -426,6 +521,7 @@ public sealed class LinuxAudioRouter : IAudioRouter
                 return;
             }
 
+            _sessionTargets?.Set(ReferenceEquals(slot, _slotA), null);
             slot.StopAndDisposeActive();
             slot.State = OutputPipelineState.Disconnected;
             slot.LastError = message;
@@ -446,6 +542,10 @@ public sealed class LinuxAudioRouter : IAudioRouter
         Volatile.Write(ref _sourcePeak, 0.0f);
         _sessionId++;
 
+        LinuxSessionTargets? targets = _sessionTargets;
+        _sessionTargets = null;
+        targets?.Clear();
+
         CancellationTokenSource? cts = _sessionCts;
         _sessionCts = null;
         if (cts != null)
@@ -453,28 +553,31 @@ public sealed class LinuxAudioRouter : IAudioRouter
             try { cts.Cancel(); } catch { }
         }
 
-        nint capHandle = _captureHandle;
-        _captureHandle = 0;
+        PulseStreamLease? capLease = _captureLease;
+        _captureLease = null;
 
         Thread? capThread = _captureThread;
         _captureThread = null;
+        bool capStarted = _captureThreadStarted;
+        _captureThreadStarted = false;
 
         _slotA.StopAndDisposeActive();
         _slotB.StopAndDisposeActive();
         _slotA.ResetToIdle();
         _slotB.ResetToIdle();
 
-        if (capThread != null && capThread != Thread.CurrentThread)
-        {
-            capThread.Join(TimeSpan.FromMilliseconds(500));
-        }
+        bool joined = !capStarted
+            || capThread == null
+            || (capThread != Thread.CurrentThread && capThread.Join(TimeSpan.FromMilliseconds(500)));
 
-        if (capHandle != 0)
+        if (capLease != null)
         {
-            PulseSimpleNative.FlushAndFree(capHandle);
+            capLease.OnCallerStop(joined);
         }
-
-        cts?.Dispose();
+        else if (joined)
+        {
+            cts?.Dispose();
+        }
     }
 
     private void CacheSessionStatusStringsLocked(int sampleRate)
@@ -568,15 +671,116 @@ public sealed class LinuxAudioRouter : IAudioRouter
         }
     }
 
+    private sealed class LinuxSessionTargets
+    {
+        public BufferedOutputPipeline? PipelineA;
+        public BufferedOutputPipeline? PipelineB;
+
+        public void Set(bool isSlotA, BufferedOutputPipeline? pipeline)
+        {
+            if (isSlotA)
+            {
+                Volatile.Write(ref PipelineA, pipeline);
+            }
+            else
+            {
+                Volatile.Write(ref PipelineB, pipeline);
+            }
+        }
+
+        public void Clear()
+        {
+            Volatile.Write(ref PipelineA, null);
+            Volatile.Write(ref PipelineB, null);
+        }
+    }
+
+    private sealed class PulseStreamLease(
+        nint pulseHandle,
+        BufferedOutputPipeline? pipeline,
+        CancellationTokenSource? cts)
+    {
+        private const int StateRunning = 0;
+        private const int StateWorkerExited = 1;
+        private const int StateCallerTimedOut = 2;
+
+        private nint _pulseHandle = pulseHandle;
+        private BufferedOutputPipeline? _pipeline = pipeline;
+        private CancellationTokenSource? _cts = cts;
+        private int _state = StateRunning;
+
+        public void AttachManagedResources(BufferedOutputPipeline? pipeline, CancellationTokenSource? cts)
+        {
+            Volatile.Write(ref _pipeline, pipeline);
+            Volatile.Write(ref _cts, cts);
+        }
+
+        /// <summary>
+        /// Called from the worker thread's <c>finally</c> block after exiting all native
+        /// <c>libpulse-simple</c> calls. Always frees the PulseAudio handle safely on exit,
+        /// and frees the pipeline + CTS if the stopping caller previously timed out on Join.
+        /// </summary>
+        public void OnWorkerExited()
+        {
+            ReleaseHandle();
+            int prev = Interlocked.CompareExchange(ref _state, StateWorkerExited, StateRunning);
+            if (prev == StateCallerTimedOut)
+            {
+                ReleaseManagedResources();
+            }
+        }
+
+        /// <summary>
+        /// Called by the stopping thread after attempting <see cref="Thread.Join(TimeSpan)"/>.
+        /// Never frees the native handle or disposes the pipeline/CTS while the worker thread
+        /// may still be inside a blocking native PulseAudio call.
+        /// </summary>
+        public void OnCallerStop(bool workerJoined)
+        {
+            if (workerJoined)
+            {
+                ReleaseHandle();
+                ReleaseManagedResources();
+                return;
+            }
+
+            int prev = Interlocked.CompareExchange(ref _state, StateCallerTimedOut, StateRunning);
+            if (prev == StateWorkerExited)
+            {
+                ReleaseHandle();
+                ReleaseManagedResources();
+            }
+        }
+
+        private void ReleaseHandle()
+        {
+            nint handle = Interlocked.Exchange(ref _pulseHandle, 0);
+            if (handle != 0)
+            {
+                PulseSimpleNative.FlushAndFree(handle);
+            }
+        }
+
+        private void ReleaseManagedResources()
+        {
+            BufferedOutputPipeline? pipeline = Interlocked.Exchange(ref _pipeline, null);
+            pipeline?.Dispose();
+
+            CancellationTokenSource? cts = Interlocked.Exchange(ref _cts, null);
+            cts?.Dispose();
+        }
+    }
+
     private sealed class LinuxOutputSlot(string name)
     {
         private float _gain = BufferedOutputPipeline.DefaultGain;
         private int _delayMs;
         private bool _isMuted;
 
-        private nint _pulseHandle;
+        private PulseStreamLease? _lease;
         private CancellationTokenSource? _cts;
         private Thread? _thread;
+        private bool _threadStarted;
 
         public string Name { get; } = name;
         public string? DeviceId { get; private set; }
@@ -587,6 +791,8 @@ public sealed class LinuxAudioRouter : IAudioRouter
         public OutputPipelineState State { get; set; } = OutputPipelineState.Idle;
         public string? LastError { get; set; }
 
+        private readonly Lock _settingsSync = new();
+
         public BufferedOutputPipeline? LivePipeline;
 
         public bool NeedsReconnect =>
@@ -596,68 +802,97 @@ public sealed class LinuxAudioRouter : IAudioRouter
 
         public void Configure(OutputChannelSettings settings)
         {
-            DeviceId = settings.DeviceId;
-            Volatile.Write(ref _gain, Math.Clamp(settings.Gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain));
-            Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
-            Volatile.Write(ref _isMuted, settings.IsMuted);
-            LastError = null;
+            lock (_settingsSync)
+            {
+                DeviceId = settings.DeviceId;
+                Volatile.Write(ref _gain, BufferedOutputPipeline.SanitizeGain(settings.Gain));
+                Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
+                Volatile.Write(ref _isMuted, settings.IsMuted);
+                LastError = null;
+            }
         }
 
         public bool UpdateSettingsLockFree(float gain, int delayMs, bool isMuted)
         {
-            float clampedGain = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+            float clampedGain = BufferedOutputPipeline.SanitizeGain(gain);
             int clampedDelay = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
 
-            Volatile.Write(ref _gain, clampedGain);
-            Volatile.Write(ref _delayMs, clampedDelay);
-            bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
-
-            BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
-            if (pipeline != null)
+            lock (_settingsSync)
             {
-                pipeline.Gain = clampedGain;
-                pipeline.DelayMs = clampedDelay;
-                pipeline.IsMuted = isMuted;
-            }
+                Volatile.Write(ref _gain, clampedGain);
+                Volatile.Write(ref _delayMs, clampedDelay);
+                bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
 
-            return previousMute != isMuted;
+                BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
+                if (pipeline != null)
+                {
+                    pipeline.Gain = clampedGain;
+                    pipeline.DelayMs = clampedDelay;
+                    pipeline.IsMuted = isMuted;
+                }
+
+                return previousMute != isMuted;
+            }
         }
 
-        public void SetActive(nint handle, BufferedOutputPipeline pipeline, CancellationTokenSource cts, Thread thread, int rate)
+        public void SetActive(
+            PulseStreamLease lease,
+            BufferedOutputPipeline pipeline,
+            CancellationTokenSource cts,
+            Thread thread,
+            bool threadStarted,
+            int rate)
         {
-            _pulseHandle = handle;
+            _lease = lease;
             _cts = cts;
             _thread = thread;
+            _threadStarted = threadStarted;
             SampleRate = rate;
             LastError = null;
             State = OutputPipelineState.Active;
-            Volatile.Write(ref LivePipeline, pipeline);
+
+            lock (_settingsSync)
+            {
+                pipeline.Gain = Gain;
+                pipeline.DelayMs = DelayMs;
+                pipeline.IsMuted = IsMuted;
+                Interlocked.Exchange(ref LivePipeline, pipeline);
+            }
         }
+
+        public void MarkThreadStarted() => _threadStarted = true;
 
         public void StopAndDisposeActive()
         {
-            BufferedOutputPipeline? pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            BufferedOutputPipeline? pipeline;
+            lock (_settingsSync)
+            {
+                pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            }
             CancellationTokenSource? cts = Interlocked.Exchange(ref _cts, null);
             Thread? thread = Interlocked.Exchange(ref _thread, null);
-            nint handle = Interlocked.Exchange(ref _pulseHandle, 0);
+            PulseStreamLease? lease = Interlocked.Exchange(ref _lease, null);
+            bool threadStarted = _threadStarted;
+            _threadStarted = false;
 
             if (cts != null)
             {
                 try { cts.Cancel(); } catch { }
             }
 
-            if (thread != null && thread != Thread.CurrentThread)
-            {
-                thread.Join(TimeSpan.FromMilliseconds(500));
-            }
+            bool joined = !threadStarted
+                || thread == null
+                || (thread != Thread.CurrentThread && thread.Join(TimeSpan.FromMilliseconds(500)));
 
-            if (handle != 0)
+            if (lease != null)
             {
-                PulseSimpleNative.FlushAndFree(handle);
+                lease.OnCallerStop(joined);
             }
-
-            pipeline?.Dispose();
-            cts?.Dispose();
+            else if (joined)
+            {
+                pipeline?.Dispose();
+                cts?.Dispose();
+            }
         }
 
         public void ResetToIdle()

@@ -1,7 +1,7 @@
 namespace DualAudio.Audio;
 
 /// <summary>
-/// Immutable value-type description of an active Windows audio render endpoint.
+/// Immutable value-type description of an active audio render endpoint.
 /// </summary>
 public readonly record struct AudioDeviceInfo(
     string Id,

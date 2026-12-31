@@ -11,28 +11,47 @@ public sealed class AudioFormatNormalizerTests
     [Fact]
     public void ConvertsIeeeFloat32ZeroCopy()
     {
-        WaveFormat format = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        WaveFormat waveFormat = WaveFormat.CreateIeeeFloatWaveFormat(48000, 2);
+        AudioSampleFormat coreFormat = AudioSampleFormat.CreateIeeeFloat32(48000, 2);
+        AudioDecoderPlan plan = coreFormat.CreateDecoderPlan();
         float[] expected = [0.5f, -0.5f, 0.25f, -0.75f];
         byte[] bytes = MemoryMarshal.AsBytes(expected.AsSpan()).ToArray();
         float[] dest = new float[4];
 
-        int frames = AudioFormatNormalizer.ConvertToFloat32(bytes, format, dest);
+        int framesAdapter = WindowsWaveFormatAdapter.ConvertToFloat32(bytes, waveFormat, dest);
+        Assert.Equal(2, framesAdapter);
+        Assert.Equal(expected, dest);
 
-        Assert.Equal(2, frames);
+        Array.Clear(dest);
+        int framesCore = AudioFormatNormalizer.ConvertToFloat32(bytes, coreFormat, dest);
+        Assert.Equal(2, framesCore);
+        Assert.Equal(expected, dest);
+
+        Array.Clear(dest);
+        int framesPlan = AudioFormatNormalizer.ConvertToFloat32(bytes, plan, dest);
+        Assert.Equal(2, framesPlan);
         Assert.Equal(expected, dest);
     }
 
     [Fact]
     public void ConvertsPcm16ToNormalizedFloat()
     {
-        var format = new WaveFormat(44100, 16, 2);
+        var waveFormat = new WaveFormat(44100, 16, 2);
+        AudioSampleFormat coreFormat = AudioSampleFormat.CreatePcm(44100, 16, 2);
         short[] pcm = [16384, -16384, 32767, -32768];
         byte[] bytes = MemoryMarshal.AsBytes(pcm.AsSpan()).ToArray();
         float[] dest = new float[4];
 
-        int frames = AudioFormatNormalizer.ConvertToFloat32(bytes, format, dest);
-
+        int frames = WindowsWaveFormatAdapter.ConvertToFloat32(bytes, waveFormat, dest);
         Assert.Equal(2, frames);
+        Assert.Equal(0.5f, dest[0], precision: 4);
+        Assert.Equal(-0.5f, dest[1], precision: 4);
+        Assert.InRange(dest[2], 0.9999f, 1.0f);
+        Assert.Equal(-1.0f, dest[3], precision: 4);
+
+        Array.Clear(dest);
+        int coreFrames = AudioFormatNormalizer.ConvertToFloat32(bytes, coreFormat, dest);
+        Assert.Equal(2, coreFrames);
         Assert.Equal(0.5f, dest[0], precision: 4);
         Assert.Equal(-0.5f, dest[1], precision: 4);
         Assert.InRange(dest[2], 0.9999f, 1.0f);
@@ -46,8 +65,14 @@ public sealed class AudioFormatNormalizerTests
         byte[] bytes24 = [0x00, 0x00, 0x40, 0x00, 0x00, 0xC0]; // +0.5 and -0.5
         float[] dest24 = new float[2];
 
-        int frames24 = AudioFormatNormalizer.ConvertToFloat32(bytes24, format24, dest24);
+        int frames24 = WindowsWaveFormatAdapter.ConvertToFloat32(bytes24, format24, dest24);
         Assert.Equal(2, frames24);
+        Assert.Equal(0.5f, dest24[0], precision: 4);
+        Assert.Equal(-0.5f, dest24[1], precision: 4);
+
+        Array.Clear(dest24);
+        int coreFrames24 = AudioFormatNormalizer.ConvertToFloat32(bytes24, AudioSampleFormat.CreatePcm(48000, 24, 1), dest24);
+        Assert.Equal(2, coreFrames24);
         Assert.Equal(0.5f, dest24[0], precision: 4);
         Assert.Equal(-0.5f, dest24[1], precision: 4);
 
@@ -57,8 +82,14 @@ public sealed class AudioFormatNormalizerTests
         BinaryPrimitives.WriteInt32LittleEndian(bytes32.AsSpan(4, 4), -1073741824); // -0.5
         float[] dest32 = new float[2];
 
-        int frames32 = AudioFormatNormalizer.ConvertToFloat32(bytes32, format32, dest32);
+        int frames32 = WindowsWaveFormatAdapter.ConvertToFloat32(bytes32, format32, dest32);
         Assert.Equal(2, frames32);
+        Assert.Equal(0.5f, dest32[0], precision: 4);
+        Assert.Equal(-0.5f, dest32[1], precision: 4);
+
+        Array.Clear(dest32);
+        int coreFrames32 = AudioFormatNormalizer.ConvertToFloat32(bytes32, AudioSampleFormat.CreatePcm(48000, 32, 1), dest32);
+        Assert.Equal(2, coreFrames32);
         Assert.Equal(0.5f, dest32[0], precision: 4);
         Assert.Equal(-0.5f, dest32[1], precision: 4);
     }

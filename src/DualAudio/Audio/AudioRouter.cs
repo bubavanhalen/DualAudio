@@ -21,6 +21,7 @@ public sealed class AudioRouter : IAudioRouter
     private MMDevice? _sourceDevice;
     private WasapiRecorder? _recorder;
     private WaveFormat? _sourceFormat;
+    private AudioDecoderPlan _sourceDecoderPlan;
 
     // Reusable float scratch buffer owned exclusively by the capture callback thread.
     private float[] _captureFloatScratch = [];
@@ -110,6 +111,7 @@ public sealed class AudioRouter : IAudioRouter
                     .Build();
 
                 _sourceFormat = _recorder.WaveFormat;
+                _sourceDecoderPlan = WindowsWaveFormatAdapter.CreateDecoderPlan(_sourceFormat);
                 CacheSessionStatusStringsLocked(_sourceFormat.SampleRate);
 
                 int initialScratchSamples = Math.Max(4096, (_sourceFormat.SampleRate / 5) * _sourceFormat.Channels);
@@ -299,7 +301,13 @@ public sealed class AudioRouter : IAudioRouter
             return;
         }
 
-        int sampleCount = frameCount * channels;
+        long sampleCount64 = (long)frameCount * channels;
+        if (sampleCount64 <= 0 || sampleCount64 > Array.MaxLength)
+        {
+            return;
+        }
+
+        int sampleCount = (int)sampleCount64;
         if (_captureFloatScratch.Length < sampleCount)
         {
             _captureFloatScratch = new float[sampleCount];
@@ -313,7 +321,7 @@ public sealed class AudioRouter : IAudioRouter
         }
         else
         {
-            frameCount = AudioFormatNormalizer.ConvertToFloat32(buffer, format, floatSpan);
+            frameCount = AudioFormatNormalizer.ConvertToFloat32(buffer, in _sourceDecoderPlan, floatSpan);
             if (frameCount <= 0)
             {
                 return;
@@ -449,25 +457,20 @@ public sealed class AudioRouter : IAudioRouter
                 initialDelayMs: slot.DelayMs,
                 isMuted: slot.IsMuted);
 
-            pipeline.AttachPlayback(device, player);
+            var provider = new WasapiOutputProvider(pipeline);
             player.PlaybackStopped += (sender, args) => OnOutputPlaybackStopped(session, slot, args);
-            player.Init(pipeline);
+            player.Init(provider);
             player.Play();
 
-            slot.SetActivePipeline(pipeline, targetRate);
+            slot.SetActivePlayback(device, player, pipeline, targetRate);
             return true;
         }
         catch (Exception ex)
         {
-            if (pipeline != null)
-            {
-                pipeline.Dispose();
-            }
-            else
-            {
-                try { player?.Dispose(); } catch { }
-                try { device?.Dispose(); } catch { }
-            }
+            try { player?.Stop(); } catch { }
+            try { player?.Dispose(); } catch { }
+            try { device?.Dispose(); } catch { }
+            pipeline?.Dispose();
 
             slot.State = OutputPipelineState.Disconnected;
             slot.LastError = FormatFriendlyAudioError($"{slot.Name} unavailable", ex);
@@ -655,6 +658,10 @@ public sealed class AudioRouter : IAudioRouter
         // Accessed lock-free on the real-time capture callback thread and live UI slider updates.
         public BufferedOutputPipeline? LivePipeline;
 
+        private readonly Lock _settingsSync = new();
+        private WasapiPlayer? _player;
+        private MMDevice? _device;
+
         public BufferedOutputPipeline? Pipeline => LivePipeline;
 
         public bool NeedsReconnect =>
@@ -664,44 +671,69 @@ public sealed class AudioRouter : IAudioRouter
 
         public void Configure(OutputChannelSettings settings)
         {
-            DeviceId = settings.DeviceId;
-            Volatile.Write(ref _gain, Math.Clamp(settings.Gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain));
-            Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
-            Volatile.Write(ref _isMuted, settings.IsMuted);
-            LastError = null;
+            lock (_settingsSync)
+            {
+                DeviceId = settings.DeviceId;
+                Volatile.Write(ref _gain, BufferedOutputPipeline.SanitizeGain(settings.Gain));
+                Volatile.Write(ref _delayMs, Math.Clamp(settings.DelayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs));
+                Volatile.Write(ref _isMuted, settings.IsMuted);
+                LastError = null;
+            }
         }
 
         public bool UpdateSettingsLockFree(float gain, int delayMs, bool isMuted)
         {
-            float clampedGain = Math.Clamp(gain, BufferedOutputPipeline.MinGain, BufferedOutputPipeline.MaxGain);
+            float clampedGain = BufferedOutputPipeline.SanitizeGain(gain);
             int clampedDelay = Math.Clamp(delayMs, DelayRingBuffer.MinDelayMs, DelayRingBuffer.MaxDelayMs);
 
-            Volatile.Write(ref _gain, clampedGain);
-            Volatile.Write(ref _delayMs, clampedDelay);
-            bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
-
-            BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
-            if (pipeline != null)
+            lock (_settingsSync)
             {
-                pipeline.Gain = clampedGain;
-                pipeline.DelayMs = clampedDelay;
-                pipeline.IsMuted = isMuted;
-            }
+                Volatile.Write(ref _gain, clampedGain);
+                Volatile.Write(ref _delayMs, clampedDelay);
+                bool previousMute = Interlocked.Exchange(ref _isMuted, isMuted);
 
-            return previousMute != isMuted;
+                BufferedOutputPipeline? pipeline = Volatile.Read(ref LivePipeline);
+                if (pipeline != null)
+                {
+                    pipeline.Gain = clampedGain;
+                    pipeline.DelayMs = clampedDelay;
+                    pipeline.IsMuted = isMuted;
+                }
+
+                return previousMute != isMuted;
+            }
         }
 
-        public void SetActivePipeline(BufferedOutputPipeline pipeline, int sampleRate)
+        public void SetActivePlayback(MMDevice device, WasapiPlayer player, BufferedOutputPipeline pipeline, int sampleRate)
         {
+            _device = device;
+            _player = player;
             SampleRate = sampleRate;
             LastError = null;
             State = OutputPipelineState.Active;
-            Volatile.Write(ref LivePipeline, pipeline);
+
+            lock (_settingsSync)
+            {
+                pipeline.Gain = Gain;
+                pipeline.DelayMs = DelayMs;
+                pipeline.IsMuted = IsMuted;
+                Interlocked.Exchange(ref LivePipeline, pipeline);
+            }
         }
 
         public void DisposeActivePipeline()
         {
-            BufferedOutputPipeline? pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            BufferedOutputPipeline? pipeline;
+            lock (_settingsSync)
+            {
+                pipeline = Interlocked.Exchange(ref LivePipeline, null);
+            }
+            WasapiPlayer? player = Interlocked.Exchange(ref _player, null);
+            MMDevice? device = Interlocked.Exchange(ref _device, null);
+
+            try { player?.Stop(); } catch { }
+            try { player?.Dispose(); } catch { }
+            try { device?.Dispose(); } catch { }
             pipeline?.Dispose();
         }
 
