@@ -125,7 +125,6 @@ jobs:
         with:
           name: DualAudio-net11-${{ matrix.rid }}-aot
           path: |
-            publish/${{ matrix.rid }}/DualAudio${{ matrix.ext }}
             publish/${{ matrix.rid }}/DualAudio-${{ matrix.rid }}${{ matrix.ext }}
             perf-${{ matrix.rid }}.txt
             dualaudio-${{ matrix.rid }}.png
@@ -148,9 +147,9 @@ jobs:
       - name: Collect platform binaries
         run: |
           mkdir -p dist
-          cp release-artifacts/DualAudio-net11-win-x64-aot/DualAudio-win-x64.exe dist/
-          cp release-artifacts/DualAudio-net11-linux-x64-aot/DualAudio-linux-x64 dist/
-          cp release-artifacts/DualAudio-net11-osx-arm64-aot/DualAudio-osx-arm64 dist/
+          cp release-artifacts/DualAudio-net11-win-x64-aot/publish/win-x64/DualAudio-win-x64.exe dist/
+          cp release-artifacts/DualAudio-net11-linux-x64-aot/publish/linux-x64/DualAudio-linux-x64 dist/
+          cp release-artifacts/DualAudio-net11-osx-arm64-aot/publish/osx-arm64/DualAudio-osx-arm64 dist/
           ls -lh dist/
 
       - name: Create GitHub Release with Native AOT assets
