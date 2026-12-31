@@ -128,8 +128,8 @@ public sealed class BufferedOutputPipelineTests
         Array.Fill(src, 0.3f);
         byte[] dst = new byte[441 * 2 * sizeof(float)];
 
-        // Warm up JIT and internal WdlResampler buffers.
-        for (int i = 0; i < 10; i++)
+        // Warm up past .NET TieredCompilation / PGO call-counting thresholds (>30 calls) and internal buffers.
+        for (int i = 0; i < 100; i++)
         {
             pipeline.WriteSourceSamples(src, 480);
             pipeline.Read(dst);

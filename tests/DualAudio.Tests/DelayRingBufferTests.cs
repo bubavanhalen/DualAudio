@@ -134,8 +134,8 @@ public sealed class DelayRingBufferTests
         Array.Fill(input, 0.25f);
         float[] output = new float[480 * channels];
 
-        // Warm up JIT and priming.
-        for (int i = 0; i < 5; i++)
+        // Warm up past .NET TieredCompilation / PGO call-counting thresholds (>30 calls) and ring priming.
+        for (int i = 0; i < 100; i++)
         {
             ring.WriteFrames(input);
             ring.ReadFrames(output);

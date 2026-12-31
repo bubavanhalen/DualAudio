@@ -16,8 +16,8 @@ public sealed class SimdSincResamplerTests
         int outFrames = outputRate / 100; // 10 ms
         float[] output = new float[outFrames * channels];
 
-        // Warm up past filter history.
-        for (int block = 0; block < 4; block++)
+        // Warm up past filter history and .NET TieredCompilation / PGO call-counting thresholds (>30 calls).
+        for (int block = 0; block < 100; block++)
         {
             int needed = resampler.PrepareInput(outFrames, out Span<float> inBuf);
             inBuf.Fill(0.75f);

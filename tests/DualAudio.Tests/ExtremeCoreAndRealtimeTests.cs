@@ -740,8 +740,8 @@ public sealed class ExtremeCoreAndRealtimeTests
             Assert.Equal(0, overBytes);
         }
 
-        // Warm up steady state.
-        for (int i = 0; i < 10; i++)
+        // Warm up steady state past .NET TieredCompilation / PGO call-counting thresholds (>30 calls).
+        for (int i = 0; i < 100; i++)
         {
             Assert.Equal(AudioProcessResult.Success, pipeline.TryWritePreparedSamples(src, srcFrames));
             Assert.Equal(AudioProcessResult.Success, pipeline.TryReadPrepared(dst, out int br));
